@@ -56,12 +56,23 @@ def read_root():
     return {"Hello": "World"}
 
 
-def test_api_application():
+def cli_api_port(base_port, worker_id):
+    """Return a worker-specific port for an API started from the CLI.
+
+    Bases are kept below the ephemeral port range (32768 and up on Linux), so
+    that an outgoing connection elsewhere in the tests can't hold the port.
+    """
+    from alchemiscale.tests.integration.conftest import get_worker_port_offset
+
+    return base_port + get_worker_port_offset(worker_id)
+
+
+def test_api_application(worker_id):
     # this checks that the gunicorn BaseApplication subclass works correctly
     # with a FastAPI app
     workers = 1
     host = "127.0.0.1"
-    port = 50100
+    port = cli_api_port(10000, worker_id)
     app = ApiApplication.from_parameters(toyapp, workers, host, port)
 
     expected_ping = {"Hello": "World"}
@@ -72,10 +83,10 @@ def test_api_application():
     assert response.json() == expected_ping
 
 
-def test_api(n4js, s3os):
+def test_api(n4js, s3os, worker_id):
     workers = 2
     host = "127.0.0.1"
-    port = 50100
+    port = cli_api_port(10000, worker_id)
     command = ["api"]
     api_opts = ["--workers", workers, "--host", host, "--port", port]
     db_opts = [
@@ -116,11 +127,9 @@ def test_api(n4js, s3os):
 
 @pytest.fixture
 def compute_api_args(uri, worker_id):
-    from alchemiscale.tests.integration.conftest import get_worker_port_offset
-
     workers = 2
     host = "127.0.0.1"
-    port = 50100 + get_worker_port_offset(worker_id)
+    port = cli_api_port(12000, worker_id)
     command = ["compute", "api"]
     api_opts = ["--workers", workers, "--host", host, "--port", port]
     db_opts = [
