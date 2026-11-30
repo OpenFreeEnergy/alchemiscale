@@ -3816,7 +3816,8 @@ class TestNeo4jStore(TestStateStore):
             cmr_2 = self.compute_manager_registration_from_name("testmanager")
             id_2 = n4js.register_computemanager(
                 cmr_2,
-                expire_time=datetime.datetime.now(tz=datetime.UTC) + timedelta(seconds=1),
+                expire_time=datetime.datetime.now(tz=datetime.UTC)
+                + timedelta(seconds=1),
             )
             assert id_2 == cmr_2.to_compute_manager_id()
             assert len(services(id_2)) == 3
@@ -4325,7 +4326,8 @@ class TestNeo4jStore(TestStateStore):
             cmr_2 = self.compute_manager_registration_from_name("testmanager")
             id_2 = n4js.register_computemanager(
                 cmr_2,
-                expire_time=datetime.datetime.now(tz=datetime.UTC) + timedelta(seconds=1),
+                expire_time=datetime.datetime.now(tz=datetime.UTC)
+                + timedelta(seconds=1),
             )
             assert not n4js.get_compute_manager_state(id_2).records
             assert not n4js.execute_query(
