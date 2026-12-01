@@ -1676,7 +1676,7 @@ class Neo4jStore(AlchemiscaleStateStore):
         }
 
     @classmethod
-    def _registration_from_node(cls, node) -> ComputeManagerRegistration:
+    def _manager_registration_from_node(cls, node) -> ComputeManagerRegistration:
         return ComputeManagerRegistration.from_dict(cls._native_props(node))
 
     @classmethod
@@ -1739,7 +1739,7 @@ class Neo4jStore(AlchemiscaleStateStore):
                 f"No compute manager registered as '{compute_manager_id}'"
             )
 
-        registration = self._registration_from_node(records[0]["cmr"])
+        registration = self._manager_registration_from_node(records[0]["cmr"])
         if self._is_stale(registration, expire_time):
             raise ComputeManagerNotFoundError(
                 f"The registration '{compute_manager_id}' expired; its last status "
@@ -1787,8 +1787,8 @@ class Neo4jStore(AlchemiscaleStateStore):
             stale, and is replaced. If ``None``, registrations don't go
             stale.
         identity
-            The identity registering; recorded in the registration's
-            ``identities``.
+            The identifier of the ``CredentialedComputeIdentity``
+            registering; recorded in the registration's ``identities``.
 
         Returns
         -------
@@ -1815,7 +1815,7 @@ class Neo4jStore(AlchemiscaleStateStore):
                     if records:
                         node = records[0]["cmr"]
                         if not self._is_stale(
-                            self._registration_from_node(node), expire_time
+                            self._manager_registration_from_node(node), expire_time
                         ):
                             tx.run(
                                 """
@@ -1909,7 +1909,7 @@ class Neo4jStore(AlchemiscaleStateStore):
                     .records
                 )
                 if records and self._is_stale(
-                    self._registration_from_node(records[0]["cmr"]), expire_time
+                    self._manager_registration_from_node(records[0]["cmr"]), expire_time
                 ):
                     self._delete_computemanager_registration(name, tx=tx)
 
