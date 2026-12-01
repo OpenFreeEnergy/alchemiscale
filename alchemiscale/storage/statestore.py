@@ -1735,7 +1735,8 @@ class Neo4jStore(AlchemiscaleStateStore):
         """Return the registration matching ``compute_manager_id``.
 
         With ``lock``, the write lock on the registration is taken before it
-        is read, so that concurrent updates are serialized.
+        is read, and held until ``tx`` ends, so that concurrent transactions
+        that read, check and then change a registration are serialized.
 
         Registrations are looked up by name alone: names are unique, and the
         UUID in ``compute_manager_id`` may be that of an instance which
@@ -1752,6 +1753,8 @@ class Neo4jStore(AlchemiscaleStateStore):
             Raised when no live registration matches ``compute_manager_id``.
 
         """
+        # Neo4j takes a node's write lock on any write to it; setting a
+        # property to its own value takes the lock without changing anything
         query = """
         MATCH (cmr:ComputeManagerRegistration {name: $name})
         %s
@@ -1833,37 +1836,52 @@ class Neo4jStore(AlchemiscaleStateStore):
         for attempt in range(2):
             try:
                 with self.transaction() as tx:
-                    query = """
-                    MATCH (cmr:ComputeManagerRegistration {name: $name})
-                    SET cmr.last_status_update = cmr.last_status_update
-                    RETURN cmr
-                    """
-                    records = tx.run(query, name=name).to_eager_result().records
+                    # lock the registration, so that another instance can't
+                    # replace it between the check below and joining it
+                    try:
+                        registration = self._get_live_registration(
+                            compute_manager_registration.to_compute_manager_id(),
+                            expire_time,
+                            lock=True,
+                            tx=tx,
+                        )
+                    except ComputeManagerNotFoundError:
+                        registration = None
 
-                    if records:
-                        node = records[0]["cmr"]
-                        if not self._is_stale(
-                            self._manager_registration_from_node(node), expire_time
-                        ):
-                            tx.run(
-                                """
-                                MATCH (cmr:ComputeManagerRegistration {name: $name})
-                                SET cmr.last_status_update = datetime($now),
-                                    cmr.identities = CASE
-                                        WHEN $identity IS NULL
-                                          OR $identity IN coalesce(cmr.identities, [])
-                                        THEN cmr.identities
-                                        ELSE coalesce(cmr.identities, []) + $identity
-                                    END
-                                """,
-                                name=name,
-                                now=now.isoformat(),
-                                identity=identity,
-                            )
-                            return ComputeManagerID(f"{name}-{node['uuid']}")
+                    if registration is not None:
+                        tx.run(
+                            """
+                            MATCH (cmr:ComputeManagerRegistration {name: $name})
+                            SET cmr.last_status_update = datetime($now),
+                                cmr.identities = CASE
+                                    WHEN $identity IS NULL
+                                      OR $identity IN coalesce(cmr.identities, [])
+                                    THEN cmr.identities
+                                    ELSE coalesce(cmr.identities, []) + $identity
+                                END
+                            """,
+                            name=name,
+                            now=now.isoformat(),
+                            identity=identity,
+                        )
+                        return registration.to_compute_manager_id()
 
-                        self._note_pause_reset(node, keep=error_history, tx=tx)
-                        self._delete_computemanager_registration(name, tx=tx)
+                    # a stale registration, if any, is replaced; record any
+                    # pause state that goes with it
+                    stale = (
+                        tx.run(
+                            "MATCH (cmr:ComputeManagerRegistration {name: $name}) "
+                            "RETURN cmr",
+                            name=name,
+                        )
+                        .to_eager_result()
+                        .records
+                    )
+                    if stale:
+                        self._note_pause_reset(
+                            stale[0]["cmr"], keep=error_history, tx=tx
+                        )
+                    self._delete_computemanager_registration(name, tx=tx)
 
                     if identity is not None:
                         compute_manager_registration = (
@@ -2577,7 +2595,7 @@ class Neo4jStore(AlchemiscaleStateStore):
 
         """
         ident = compute_manager_id.to_dict()
-        transient = [
+        transient_kinds = [
             JobRecordKind.ACTIVE.value,
             JobRecordKind.REGISTERED.value,
             JobRecordKind.UNREGISTERED.value,
@@ -2596,10 +2614,10 @@ class Neo4jStore(AlchemiscaleStateStore):
                 """
                 MATCH (cmr:ComputeManagerRegistration {name: $name})
                 UNWIND $records AS rec
-                OPTIONAL MATCH (cmr)-[:RECORDS]->(handled:ComputeManagerJobRecord
-                    {job_name: rec.job_name, kind: $handled})
-                WITH cmr, rec, handled
-                WHERE NOT (rec.kind IN $transient AND handled IS NOT NULL)
+                OPTIONAL MATCH (cmr)-[:RECORDS]->(handled_record:ComputeManagerJobRecord
+                    {job_name: rec.job_name, kind: $handled_kind})
+                WITH cmr, rec, handled_record
+                WHERE NOT (rec.kind IN $transient_kinds AND handled_record IS NOT NULL)
                 MERGE (cmr)-[:RECORDS]->(r:ComputeManagerJobRecord
                     {job_name: rec.job_name, kind: rec.kind})
                 ON CREATE SET
@@ -2610,8 +2628,8 @@ class Neo4jStore(AlchemiscaleStateStore):
                     r.reason = rec.reason
                 """,
                 records=[props(r) for r in state_update.records],
-                handled=JobRecordKind.HANDLED.value,
-                transient=transient,
+                handled_kind=JobRecordKind.HANDLED.value,
+                transient_kinds=transient_kinds,
                 **ident,
             )
 
@@ -2624,7 +2642,7 @@ class Neo4jStore(AlchemiscaleStateStore):
         ] + [
             {"job_name": job_name, "kind": kind}
             for job_name in handled_jobs
-            for kind in transient
+            for kind in transient_kinds
         ]
         if forget:
             tx.run(
