@@ -164,7 +164,8 @@ class ComputeManagerRegistration(BaseModel):
     probe_job: str | None = None
     #: start of probation after a passing probe, if on probation
     probation_started_at: datetime.datetime | None = None
-    #: compute identities that created or joined the registration
+    #: identifiers of the CredentialedComputeIdentity objects that created or
+    #: joined the registration; not ComputeManagerIDs
     identities: list[str] = []
 
     TRANSITION_FIELDS: ClassVar[frozenset[str]] = frozenset(
@@ -248,7 +249,8 @@ class ComputeManagerJobRecord(BaseModel):
     at: datetime.datetime
     submitted_at: datetime.datetime | None = None
     ended_at: datetime.datetime | None = None
-    #: for FAILURE records, a :class:`alchemiscale.compute.backend.FailureKind` value
+    #: for FAILURE records, why the job failed: "INFRASTRUCTURE" if the
+    #: platform failed it, or "WORKLOAD" if the job itself failed
     failure_kind: str | None = None
     reason: str | None = None
 

@@ -230,8 +230,9 @@ A registration that hasn't been updated within ``ALCHEMISCALE_COMPUTE_API_MANAGE
 The compute API treats a stale registration as gone: the next instance to register replaces it, and an instance requesting an instruction or updating its status gets a 404, re-registers, and carries on.
 Set ``ALCHEMISCALE_COMPUTE_API_MANAGER_EXPIRE_SECONDS`` to a small multiple of the managers' ``sleep_interval``: it's how long a registration outlives a manager that was killed.
 
-The compute API finds a registration by the manager's name alone: the UUID in a compute manager ID identifies the instance or registration that created it, but an instance can keep using its own ID after joining, or after its registration was replaced.
-The identities that created or joined a registration are recorded in its ``identities``.
+The compute API finds a registration by the manager's name, ignoring the UUID in the compute manager ID.
+An instance whose ID differs from the registration's, such as a compute manager before v0.9 that joined an existing registration, still reaches the shared registration.
+A registration's ``identities`` lists the compute identities that authenticated to create or join it; these are credential identifiers, not compute manager IDs.
 
 Everything stored on a registration, including its job records and pause state, goes when it expires.
 A compute service may start while its manager's registration is missing, for instance while it is being recreated; the service registers anyway, and belongs to the registration once there is one, since services belong to the registration under their manager's name.
