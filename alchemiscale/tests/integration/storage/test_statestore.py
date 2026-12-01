@@ -3660,7 +3660,7 @@ class TestNeo4jStore(TestStateStore):
             if not results.records:
                 return False
 
-            stored = n4js._registration_from_node(results.records[0]["cmr"])
+            stored = n4js._manager_registration_from_node(results.records[0]["cmr"])
             return cmr.to_dict() == stored.to_dict()
 
         @staticmethod
