@@ -202,6 +202,18 @@ class Neo4jStore(AlchemiscaleStateStore):
             else:
                 tx.commit()
 
+    def write_transaction(self, func, *args, **kwargs):
+        """Run ``func(tx, *args, **kwargs)`` in a write transaction, and
+        return its result.
+
+        The transaction is retried on transient errors, such as a deadlock
+        between transactions waiting for each other's locks, so ``func`` may
+        run more than once, and should change nothing outside of ``tx``.
+
+        """
+        with self.graph.session(database=self.db_name) as session:
+            return session.execute_write(func, *args, **kwargs)
+
     def chainable(func):
         def inner(self, *args, **kwargs):
             if kwargs.get("tx") is not None:
@@ -1725,6 +1737,33 @@ class Neo4jStore(AlchemiscaleStateStore):
         tx.run(query, name=name)
 
     @chainable
+    def _lock_registration(self, name: str, tx=None):
+        """Take the write lock on the registration under ``name``, and return
+        its node, or ``None`` if there is no registration.
+
+        The lock is held until ``tx`` ends, so that concurrent transactions
+        that read, check and then change a registration are serialized.
+
+        """
+        # Neo4j takes a node's write lock on any write to it; setting a
+        # property to its own value takes the lock without changing anything
+        query = """
+        MATCH (cmr:ComputeManagerRegistration {name: $name})
+        SET cmr.last_status_update = cmr.last_status_update
+        RETURN cmr
+        """
+        while True:
+            records = tx.run(query, name=name).to_eager_result().records
+            if not records:
+                return None
+
+            # a registration deleted while we waited for its lock comes back
+            # without properties; match again, for any that replaced it
+            node = records[0]["cmr"]
+            if node.get("name") is not None:
+                return node
+
+    @chainable
     def _get_live_registration(
         self,
         compute_manager_id: ComputeManagerID,
@@ -1735,8 +1774,7 @@ class Neo4jStore(AlchemiscaleStateStore):
         """Return the registration matching ``compute_manager_id``.
 
         With ``lock``, the write lock on the registration is taken before it
-        is read, and held until ``tx`` ends, so that concurrent transactions
-        that read, check and then change a registration are serialized.
+        is read, as by :meth:`_lock_registration`.
 
         Registrations are looked up by name alone: names are unique, and the
         UUID in ``compute_manager_id`` may be that of an instance which
@@ -1753,20 +1791,25 @@ class Neo4jStore(AlchemiscaleStateStore):
             Raised when no live registration matches ``compute_manager_id``.
 
         """
-        # Neo4j takes a node's write lock on any write to it; setting a
-        # property to its own value takes the lock without changing anything
-        query = """
-        MATCH (cmr:ComputeManagerRegistration {name: $name})
-        %s
-        RETURN cmr
-        """ % ("SET cmr.last_status_update = cmr.last_status_update" if lock else "")
-        records = tx.run(query, name=compute_manager_id.name).to_eager_result().records
-        if not records:
+        if lock:
+            node = self._lock_registration(compute_manager_id.name, tx=tx)
+        else:
+            records = (
+                tx.run(
+                    "MATCH (cmr:ComputeManagerRegistration {name: $name}) RETURN cmr",
+                    name=compute_manager_id.name,
+                )
+                .to_eager_result()
+                .records
+            )
+            node = records[0]["cmr"] if records else None
+
+        if node is None:
             raise ComputeManagerNotFoundError(
                 f"No compute manager registered as '{compute_manager_id}'"
             )
 
-        registration = self._manager_registration_from_node(records[0]["cmr"])
+        registration = self._manager_registration_from_node(node)
         if self._is_stale(registration, expire_time):
             raise ComputeManagerNotFoundError(
                 f"The registration '{compute_manager_id}' expired; its last status "
@@ -1830,73 +1873,61 @@ class Neo4jStore(AlchemiscaleStateStore):
         """
         name = compute_manager_registration.name
         now = datetime.datetime.now(tz=datetime.UTC)
+        if identity is not None:
+            compute_manager_registration = compute_manager_registration.model_copy(
+                update={"identities": [identity]}
+            )
 
-        # two instances creating the registration at once is resolved by the
-        # uniqueness constraint on the name: the second retries, and joins
+        def register(tx) -> ComputeManagerID:
+            # lock the registration, so that another instance can't replace
+            # it between the check below and joining it
+            try:
+                registration = self._get_live_registration(
+                    compute_manager_registration.to_compute_manager_id(),
+                    expire_time,
+                    lock=True,
+                    tx=tx,
+                )
+            except ComputeManagerNotFoundError:
+                registration = None
+
+            if registration is not None:
+                tx.run(
+                    """
+                    MATCH (cmr:ComputeManagerRegistration {name: $name})
+                    SET cmr.last_status_update = datetime($now),
+                        cmr.identities = CASE
+                            WHEN $identity IS NULL
+                              OR $identity IN coalesce(cmr.identities, [])
+                            THEN cmr.identities
+                            ELSE coalesce(cmr.identities, []) + $identity
+                        END
+                    """,
+                    name=name,
+                    now=now.isoformat(),
+                    identity=identity,
+                )
+                return registration.to_compute_manager_id()
+
+            # a stale registration, if any, is replaced; record any pause
+            # state that goes with it
+            stale = self._lock_registration(name, tx=tx)
+            if stale is not None:
+                self._note_pause_reset(stale, keep=error_history, tx=tx)
+            self._delete_computemanager_registration(name, tx=tx)
+            node = Node(
+                "ComputeManagerRegistration", **compute_manager_registration.to_dict()
+            )
+            create_subgraph(tx, Subgraph() | node)
+            return compute_manager_registration.to_compute_manager_id()
+
+        # instances replacing a stale registration at once may deadlock, and
+        # are retried as a transient error; instances creating it where there
+        # was none are resolved by the uniqueness constraint on the name: the
+        # second retries, and joins
         for attempt in range(2):
             try:
-                with self.transaction() as tx:
-                    # lock the registration, so that another instance can't
-                    # replace it between the check below and joining it
-                    try:
-                        registration = self._get_live_registration(
-                            compute_manager_registration.to_compute_manager_id(),
-                            expire_time,
-                            lock=True,
-                            tx=tx,
-                        )
-                    except ComputeManagerNotFoundError:
-                        registration = None
-
-                    if registration is not None:
-                        tx.run(
-                            """
-                            MATCH (cmr:ComputeManagerRegistration {name: $name})
-                            SET cmr.last_status_update = datetime($now),
-                                cmr.identities = CASE
-                                    WHEN $identity IS NULL
-                                      OR $identity IN coalesce(cmr.identities, [])
-                                    THEN cmr.identities
-                                    ELSE coalesce(cmr.identities, []) + $identity
-                                END
-                            """,
-                            name=name,
-                            now=now.isoformat(),
-                            identity=identity,
-                        )
-                        return registration.to_compute_manager_id()
-
-                    # a stale registration, if any, is replaced; record any
-                    # pause state that goes with it
-                    stale = (
-                        tx.run(
-                            "MATCH (cmr:ComputeManagerRegistration {name: $name}) "
-                            "RETURN cmr",
-                            name=name,
-                        )
-                        .to_eager_result()
-                        .records
-                    )
-                    if stale:
-                        self._note_pause_reset(
-                            stale[0]["cmr"], keep=error_history, tx=tx
-                        )
-                    self._delete_computemanager_registration(name, tx=tx)
-
-                    if identity is not None:
-                        compute_manager_registration = (
-                            compute_manager_registration.model_copy(
-                                update={"identities": [identity]}
-                            )
-                        )
-                    node = Node(
-                        "ComputeManagerRegistration",
-                        **compute_manager_registration.to_dict(),
-                    )
-                    create_subgraph(tx, Subgraph() | node)
-
-                return compute_manager_registration.to_compute_manager_id()
-
+                return self.write_transaction(register)
             except ConstraintError:
                 if attempt:
                     raise
@@ -1940,7 +1971,8 @@ class Neo4jStore(AlchemiscaleStateStore):
         WHERE cmr.last_status_update < datetime($expire_time)
         RETURN cmr.name AS name
         """
-        with self.transaction() as tx:
+
+        def expire(tx):
             names = [
                 record["name"]
                 for record in tx.run(query, expire_time=expire_time.isoformat())
@@ -1949,24 +1981,15 @@ class Neo4jStore(AlchemiscaleStateStore):
             ]
             for name in names:
                 # take the write lock, and check again: the registration may
-                # have been renewed or replaced since it was read
-                records = (
-                    tx.run(
-                        """
-                        MATCH (cmr:ComputeManagerRegistration {name: $name})
-                        SET cmr.last_status_update = cmr.last_status_update
-                        RETURN cmr
-                        """,
-                        name=name,
-                    )
-                    .to_eager_result()
-                    .records
-                )
-                if records and self._is_stale(
-                    self._manager_registration_from_node(records[0]["cmr"]), expire_time
+                # have been renewed, replaced or removed since it was read
+                node = self._lock_registration(name, tx=tx)
+                if node is not None and self._is_stale(
+                    self._manager_registration_from_node(node), expire_time
                 ):
-                    self._note_pause_reset(records[0]["cmr"], keep=error_history, tx=tx)
+                    self._note_pause_reset(node, keep=error_history, tx=tx)
                     self._delete_computemanager_registration(name, tx=tx)
+
+        self.write_transaction(expire)
 
     @chainable
     def _note_pause_reset(self, node, keep: int = 20, tx=None):
@@ -2346,7 +2369,7 @@ class Neo4jStore(AlchemiscaleStateStore):
 
         now = update_time or datetime.datetime.now(tz=datetime.UTC)
 
-        with self.transaction() as tx:
+        def update(tx) -> tuple[bool, ComputeManagerState]:
             registration = self._get_live_registration(
                 compute_manager_id, expire_time, lock=True, tx=tx
             )
@@ -2428,9 +2451,9 @@ class Neo4jStore(AlchemiscaleStateStore):
 
             self._merge_job_records(compute_manager_id, state_update, tx=tx)
 
-            state = self.get_compute_manager_state(compute_manager_id, tx=tx)
+            return applied, self.get_compute_manager_state(compute_manager_id, tx=tx)
 
-        return applied, state
+        return self.write_transaction(update)
 
     def request_compute_manager_probe(
         self, name: str, expire_time: datetime.datetime | None = None
@@ -2587,11 +2610,14 @@ class Neo4jStore(AlchemiscaleStateStore):
     ):
         """Merge the job records in ``state_update`` into a registration.
 
-        Records already stored are left unchanged. A HANDLED record replaces
-        the job's ACTIVE, REGISTERED and UNREGISTERED records, and those are
-        not added for a job that is already handled. FAILURE records older
-        than the registration's ``last_healthy_at`` no longer count, and are
-        removed.
+        The records in ``state_update.forget`` are removed first, so that,
+        for example, a job's HANDLED record can be forgotten and its ACTIVE
+        record added in one update. Records already stored are left
+        unchanged. A HANDLED record replaces the job's ACTIVE, REGISTERED
+        and UNREGISTERED records, and those are not added for a job that is
+        already handled. FAILURE records that ended
+        no later than the registration's ``last_healthy_at``, or were written
+        by then if they have no end, no longer count, and are removed.
 
         """
         ident = compute_manager_id.to_dict()
@@ -2608,6 +2634,26 @@ class Neo4jStore(AlchemiscaleStateStore):
                 if isinstance(value, datetime.datetime):
                     dct[key] = value.isoformat()
             return dct
+
+        def forget_records(forget: list[dict]):
+            tx.run(
+                """
+                UNWIND $forget AS f
+                MATCH (:ComputeManagerRegistration {name: $name})
+                      -[:RECORDS]->(r:ComputeManagerJobRecord
+                          {job_name: f.job_name, kind: f.kind})
+                DETACH DELETE r
+                """,
+                forget=forget,
+                **ident,
+            )
+
+        forget = [
+            {"job_name": job_name, "kind": kind.value}
+            for job_name, kind in state_update.forget
+        ]
+        if forget:
+            forget_records(forget)
 
         if state_update.records:
             tx.run(
@@ -2636,34 +2682,20 @@ class Neo4jStore(AlchemiscaleStateStore):
         handled_jobs = [
             r.job_name for r in state_update.records if r.kind == JobRecordKind.HANDLED
         ]
-        forget = [
-            {"job_name": job_name, "kind": kind.value}
-            for job_name, kind in state_update.forget
-        ] + [
+        replaced = [
             {"job_name": job_name, "kind": kind}
             for job_name in handled_jobs
             for kind in transient_kinds
         ]
-        if forget:
-            tx.run(
-                """
-                UNWIND $forget AS f
-                MATCH (:ComputeManagerRegistration {name: $name})
-                      -[:RECORDS]->(r:ComputeManagerJobRecord
-                          {job_name: f.job_name, kind: f.kind})
-                DETACH DELETE r
-                """,
-                forget=forget,
-                **ident,
-            )
+        if replaced:
+            forget_records(replaced)
 
         tx.run(
             """
             MATCH (cmr:ComputeManagerRegistration {name: $name})
                   -[:RECORDS]->(r:ComputeManagerJobRecord {kind: $failure})
             WHERE cmr.last_healthy_at IS NOT NULL
-              AND r.ended_at IS NOT NULL
-              AND r.ended_at <= cmr.last_healthy_at
+              AND coalesce(r.ended_at, r.at) <= cmr.last_healthy_at
             DETACH DELETE r
             """,
             failure=JobRecordKind.FAILURE.value,
