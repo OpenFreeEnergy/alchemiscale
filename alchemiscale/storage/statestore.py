@@ -1515,12 +1515,43 @@ class Neo4jStore(AlchemiscaleStateStore):
 
         """
 
-        node = Node(
-            "ComputeServiceRegistration", **compute_service_registration.to_dict()
-        )
+        manager_name = compute_service_registration.manager_name
 
-        with self.transaction() as tx:
+        def register(tx):
+            node = Node(
+                "ComputeServiceRegistration", **compute_service_registration.to_dict()
+            )
             create_subgraph(tx, Subgraph() | node)
+
+            # record that the job running the service registered, since a
+            # short-lived service may come and go between its manager's
+            # cycles; the manager's registration is locked, so that it isn't
+            # replaced or removed while the record is written
+            if (
+                manager_name
+                and self._lock_registration(manager_name, tx=tx) is not None
+            ):
+                tx.run(
+                    """
+                    MATCH (cmr:ComputeManagerRegistration {name: $manager_name})
+                    WHERE NOT EXISTS {
+                        MATCH (cmr)-[:RECORDS]->(:ComputeManagerJobRecord
+                            {job_name: $job_name, kind: $handled_kind})
+                    }
+                    MERGE (cmr)-[:RECORDS]->(r:ComputeManagerJobRecord
+                        {job_name: $job_name, kind: $registered_kind})
+                    ON CREATE SET r.at = datetime($now)
+                    """,
+                    manager_name=manager_name,
+                    job_name=compute_service_registration.identifier.name,
+                    handled_kind=JobRecordKind.HANDLED.value,
+                    registered_kind=JobRecordKind.REGISTERED.value,
+                    now=compute_service_registration.registered.isoformat(),
+                )
+
+        # registering may deadlock with a transaction replacing or removing
+        # the manager's registration, and is retried
+        self.write_transaction(register)
 
         return compute_service_registration.identifier
 
