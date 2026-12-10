@@ -7,6 +7,8 @@ from itertools import chain
 import operator
 from collections import defaultdict
 import uuid
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from gufe import AlchemicalNetwork
@@ -4333,3 +4335,138 @@ class TestNeo4jStore(TestStateStore):
             assert not n4js.execute_query(
                 "MATCH (r:ComputeManagerJobRecord) RETURN r"
             ).records
+
+        def test_state_merge_forget_and_record(self, n4js: Neo4jStore):
+            cmr = self.compute_manager_registration_from_name("testmanager")
+            compute_manager_id = n4js.register_computemanager(cmr)
+            now = datetime.datetime.now(tz=datetime.UTC)
+
+            def update(**kwargs):
+                return n4js.update_compute_manager_status(
+                    compute_manager_id,
+                    ComputeManagerStatus.OK,
+                    saturation=0,
+                    state_update=ComputeManagerStateUpdate(**kwargs),
+                )[1]
+
+            # a record forgotten and recorded again in one update is kept
+            update(
+                records=[
+                    self.record("testmanager.a", JobRecordKind.HANDLED, ended_at=now)
+                ]
+            )
+            state = update(
+                forget=[("testmanager.a", JobRecordKind.HANDLED)],
+                records=[self.record("testmanager.a", JobRecordKind.ACTIVE)],
+            )
+            assert [r.kind for r in state.records] == [JobRecordKind.ACTIVE]
+
+            # a failure without an end is removed once healthy after it was
+            # written
+            update(
+                forget=[("testmanager.a", JobRecordKind.ACTIVE)],
+                records=[
+                    self.record(
+                        "testmanager.b",
+                        JobRecordKind.FAILURE,
+                        failure_kind="INFRASTRUCTURE",
+                    )
+                ],
+            )
+            state = update(last_healthy_at=datetime.datetime.now(tz=datetime.UTC))
+            assert not state.records
+
+        @staticmethod
+        def run_concurrently(*calls):
+            """Run each of ``calls`` in its own thread, starting together, and
+            return their results, or the exceptions they raised."""
+            barrier = threading.Barrier(len(calls))
+
+            def run(call):
+                barrier.wait()
+                try:
+                    return call()
+                except Exception as e:
+                    return e
+
+            with ThreadPoolExecutor(len(calls)) as pool:
+                return list(pool.map(run, calls))
+
+        def make_stale(self, n4js: Neo4jStore, name: str = "testmanager"):
+            """Register a manager whose registration is two hours old, and
+            return its ID with an expire time that makes it stale."""
+            now = datetime.datetime.now(tz=datetime.UTC)
+            compute_manager_id = n4js.register_computemanager(
+                self.compute_manager_registration_from_name(name)
+            )
+            n4js.update_compute_manager_status(
+                compute_manager_id,
+                ComputeManagerStatus.OK,
+                saturation=0,
+                update_time=now - timedelta(hours=2),
+            )
+            return compute_manager_id, now - timedelta(hours=1)
+
+        @pytest.mark.parametrize("instances", [2, 4])
+        def test_concurrent_register_stale(self, n4js: Neo4jStore, instances):
+            # instances replacing a stale registration at once all join one
+            for _ in range(3):
+                stale_id, expire_time = self.make_stale(n4js)
+                registrations = [
+                    self.compute_manager_registration_from_name("testmanager")
+                    for _ in range(instances)
+                ]
+                results = self.run_concurrently(
+                    *(
+                        lambda cmr=cmr: n4js.register_computemanager(
+                            cmr, expire_time=expire_time
+                        )
+                        for cmr in registrations
+                    )
+                )
+                assert not [r for r in results if isinstance(r, Exception)]
+                assert len(set(results)) == 1
+                assert results[0] != stale_id
+                assert self.confirm_is_registered(n4js, results[0])
+                n4js._delete_computemanager_registration("testmanager")
+
+        def test_concurrent_expire(self, n4js: Neo4jStore):
+            # concurrent expiry, alone and racing a replacing registration,
+            # removes the stale registration without errors
+            for _ in range(3):
+                stale_id, expire_time = self.make_stale(n4js)
+                results = self.run_concurrently(
+                    lambda: n4js.expire_computemanager_registrations(expire_time),
+                    lambda: n4js.expire_computemanager_registrations(expire_time),
+                )
+                assert results == [None, None]
+                assert not self.confirm_is_registered(n4js, stale_id)
+
+                stale_id, expire_time = self.make_stale(n4js)
+                cmr = self.compute_manager_registration_from_name("testmanager")
+                results = self.run_concurrently(
+                    lambda: n4js.expire_computemanager_registrations(expire_time),
+                    lambda: n4js.register_computemanager(cmr, expire_time=expire_time),
+                )
+                assert results == [None, cmr.to_compute_manager_id()]
+                assert self.confirm_is_registered(n4js, cmr.to_compute_manager_id())
+                n4js._delete_computemanager_registration("testmanager")
+
+        def test_concurrent_update_replaced(self, n4js: Neo4jStore):
+            # an update of a stale registration being replaced finds it
+            # missing, or, once replaced, updates the replacement
+            for _ in range(3):
+                stale_id, expire_time = self.make_stale(n4js)
+                cmr = self.compute_manager_registration_from_name("testmanager")
+                results = self.run_concurrently(
+                    lambda: n4js.update_compute_manager_status(
+                        stale_id,
+                        ComputeManagerStatus.OK,
+                        saturation=0,
+                        expire_time=expire_time,
+                    ),
+                    lambda: n4js.register_computemanager(cmr, expire_time=expire_time),
+                )
+                assert isinstance(results[0], (ComputeManagerNotFoundError, tuple))
+                assert results[1] == cmr.to_compute_manager_id()
+                n4js._delete_computemanager_registration("testmanager")
