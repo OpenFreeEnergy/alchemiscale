@@ -4630,3 +4630,32 @@ class TestNeo4jStore(TestStateStore):
                 assert isinstance(results[0], (ComputeManagerNotFoundError, tuple))
                 assert results[1] == cmr.to_compute_manager_id()
                 n4js._delete_computemanager_registration("testmanager")
+
+        def test_concurrent_register_service(self, n4js: Neo4jStore):
+            # a compute service registering while its manager's stale
+            # registration is replaced or expired registers without errors
+            for _ in range(5):
+                for replace in (True, False):
+                    stale_id, expire_time = self.make_stale(n4js)
+                    cmr = self.compute_manager_registration_from_name("testmanager")
+                    results = self.run_concurrently(
+                        lambda: self.create_compute_service(n4js, stale_id),
+                        (
+                            (
+                                lambda: n4js.register_computemanager(
+                                    cmr, expire_time=expire_time
+                                )
+                            )
+                            if replace
+                            else (
+                                lambda: n4js.expire_computemanager_registrations(
+                                    expire_time
+                                )
+                            )
+                        ),
+                    )
+                    assert not [r for r in results if isinstance(r, Exception)]
+                    n4js._delete_computemanager_registration("testmanager")
+                    n4js.execute_query(
+                        "MATCH (n:ComputeServiceRegistration) DETACH DELETE n"
+                    )
