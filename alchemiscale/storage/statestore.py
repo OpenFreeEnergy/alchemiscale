@@ -2370,11 +2370,12 @@ class Neo4jStore(AlchemiscaleStateStore):
     ):
         """Merge the job records in ``state_update`` into a registration.
 
-        The records in ``state_update.forget`` are removed first, so that a
-        record can be forgotten and added again in one update. Records
-        already stored are left unchanged. A HANDLED record replaces the
-        job's ACTIVE, REGISTERED and UNREGISTERED records, and those are not
-        added for a job that is already handled. FAILURE records that ended
+        The records in ``state_update.forget`` are removed first, so that,
+        for example, a job's HANDLED record can be forgotten and its ACTIVE
+        record added in one update. Records already stored are left
+        unchanged. A HANDLED record replaces the job's ACTIVE, REGISTERED
+        and UNREGISTERED records, and those are not added for a job that is
+        already handled. FAILURE records that ended
         no later than the registration's ``last_healthy_at``, or were written
         by then if they have no end, no longer count, and are removed.
 
