@@ -1642,12 +1642,14 @@ class Neo4jStore(AlchemiscaleStateStore):
             The number of failures allowed to occur between ``forgive_time``
             and now. Any value greater than this denies the claim request.
         """
-        # get the number of failures that occured after `forgive_time`
+        # get the number of failures that occured after `forgive_time`; a
+        # compute service deregistered while this runs reads as having no
+        # failure times, and counts as having no failures
         query = """
         UNWIND $compute_service_ids as compute_service_id
         MATCH (cs:ComputeServiceRegistration {identifier: compute_service_id})
         SET cs.failure_times = [entry IN cs.failure_times WHERE entry > datetime($forgive_time)]
-        RETURN size(cs.failure_times) as n_failures
+        RETURN coalesce(size(cs.failure_times), 0) as n_failures
         """
         results = self.execute_query(
             query, compute_service_ids=compute_service_ids, forgive_time=forgive_time
@@ -2375,9 +2377,9 @@ class Neo4jStore(AlchemiscaleStateStore):
         record added in one update. Records already stored are left
         unchanged. A HANDLED record replaces the job's ACTIVE, REGISTERED
         and UNREGISTERED records, and those are not added for a job that is
-        already handled. FAILURE records that ended
-        no later than the registration's ``last_healthy_at``, or were written
-        by then if they have no end, no longer count, and are removed.
+        already handled. FAILURE records that ended no later than the
+        registration's ``last_healthy_at``, or were written by then if they
+        have no end, no longer count, and are removed.
 
         """
         ident = compute_manager_id.to_dict()
