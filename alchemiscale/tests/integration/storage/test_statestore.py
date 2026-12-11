@@ -4337,12 +4337,126 @@ class TestNeo4jStore(TestStateStore):
             errors = n4js.get_compute_manager_errors("testmanager")
             assert [e.detail for e in errors] == ["second", "first", "paused"]
 
+        def test_error_history_order(self, n4js: Neo4jStore):
+            # an update's time is taken before it waits for the lock, so
+            # entries are ordered and trimmed in the order they were recorded,
+            # whatever their times
+            cmr = self.compute_manager_registration_from_name("testmanager")
+            compute_manager_id = n4js.register_computemanager(cmr)
+            now = datetime.datetime.now(tz=datetime.UTC)
+            for i in range(4):
+                n4js.update_compute_manager_status(
+                    compute_manager_id,
+                    ComputeManagerStatus.DEGRADED,
+                    f"paused {i}",
+                    0,
+                    update_time=now - timedelta(seconds=i),
+                    error_history=3,
+                )
+            errors = n4js.get_compute_manager_errors("testmanager")
+            assert [e.detail for e in errors] == ["paused 3", "paused 2", "paused 1"]
+
+        def test_concurrent_error_history(self, n4js: Neo4jStore):
+            # writers to one name record in commit order, which the
+            # registration's version gives, and trim to the most recent
+            cmr = self.compute_manager_registration_from_name("testmanager")
+            compute_manager_id = n4js.register_computemanager(cmr)
+            now = datetime.datetime.now(tz=datetime.UTC)
+            writers = 6
+            results = self.run_concurrently(
+                *(
+                    lambda i=i: n4js.update_compute_manager_status(
+                        compute_manager_id,
+                        ComputeManagerStatus.DEGRADED,
+                        f"paused {i}",
+                        0,
+                        update_time=now - timedelta(seconds=i),
+                        error_history=4,
+                    )
+                    for i in range(writers)
+                )
+            )
+            assert not [r for r in results if isinstance(r, Exception)]
+            committed = sorted(
+                range(writers), key=lambda i: results[i][1].registration.version
+            )
+
+            errors = n4js.get_compute_manager_errors("testmanager")
+            assert [e.detail for e in errors] == [
+                f"paused {i}" for i in reversed(committed[-4:])
+            ]
+            seqs = n4js.execute_query("""
+                MATCH (e:ComputeManagerError {name: "testmanager"})
+                RETURN e.seq AS seq ORDER BY seq
+                """).records
+            assert [r["seq"] for r in seqs] == list(range(writers - 3, writers + 1))
+
+        def test_error_history_none_kept(self, n4js: Neo4jStore):
+            cmr = self.compute_manager_registration_from_name("testmanager")
+            compute_manager_id = n4js.register_computemanager(cmr)
+            n4js.update_compute_manager_status(
+                compute_manager_id, ComputeManagerStatus.DEGRADED, "paused 1", 0
+            )
+            assert len(n4js.get_compute_manager_errors("testmanager")) == 1
+
+            # with no history kept, entries are trimmed as they are recorded
+            applied, _ = n4js.update_compute_manager_status(
+                compute_manager_id,
+                ComputeManagerStatus.DEGRADED,
+                "paused 2",
+                0,
+                state_update=ComputeManagerStateUpdate(events=["an event"]),
+                error_history=0,
+            )
+            assert applied
+            assert n4js.get_compute_manager_errors("testmanager") == []
+
+        def test_degraded_expiry_not_noted(self, n4js: Neo4jStore):
+            # a manager that reports DEGRADED, as 0.8 managers do when slow,
+            # isn't paused, so its expiry resets no pause state
+            cmr = self.compute_manager_registration_from_name("testmanager")
+            compute_manager_id = n4js.register_computemanager(cmr)
+            n4js.update_compute_manager_status(
+                compute_manager_id, ComputeManagerStatus.DEGRADED, "slow", 0
+            )
+            n4js.expire_computemanager_registrations(
+                datetime.datetime.now(tz=datetime.UTC) + timedelta(seconds=1)
+            )
+            errors = n4js.get_compute_manager_errors("testmanager")
+            assert [e.detail for e in errors] == ["slow"]
+
+        def test_clear_error_pause_reset_noted(self, n4js: Neo4jStore):
+            cmr = self.compute_manager_registration_from_name("testmanager")
+            compute_manager_id = n4js.register_computemanager(cmr)
+            n4js.update_compute_manager_status(
+                compute_manager_id,
+                ComputeManagerStatus.ERROR,
+                "exited",
+                state_update=ComputeManagerStateUpdate(
+                    transition={"pause_cause": "permanent", "backoff_seconds": 60}
+                ),
+            )
+            n4js.clear_errored_computemanager(compute_manager_id, error_history=5)
+
+            latest = n4js.get_compute_manager_errors("testmanager")[0]
+            assert latest.status == "ERROR"
+            assert latest.detail == (
+                "The registration was cleared, and its pause state was reset; "
+                "it was paused (permanent)"
+            )
+
         @pytest.mark.parametrize("by", ["expiry", "register"])
         def test_pause_reset_noted(self, n4js: Neo4jStore, by):
             cmr = self.compute_manager_registration_from_name("testmanager")
             compute_manager_id = n4js.register_computemanager(cmr)
             n4js.update_compute_manager_status(
-                compute_manager_id, ComputeManagerStatus.DEGRADED, "paused", 0
+                compute_manager_id,
+                ComputeManagerStatus.DEGRADED,
+                "paused",
+                0,
+                state_update=ComputeManagerStateUpdate(
+                    transition={"pause_cause": "workload", "backoff_seconds": 60}
+                ),
             )
             later = datetime.datetime.now(tz=datetime.UTC) + timedelta(seconds=1)
             if by == "expiry":
@@ -4355,8 +4469,10 @@ class TestNeo4jStore(TestStateStore):
 
             latest = n4js.get_compute_manager_errors("testmanager")[0]
             assert latest.status == "DEGRADED"
-            assert "pause state was reset" in latest.detail
-            assert "paused" in latest.detail
+            assert latest.detail == (
+                "The registration expired, and its pause state was reset; "
+                "it was paused (workload): paused"
+            )
 
             # an OK registration expiring isn't noted
             n4js.expire_computemanager_registrations(
