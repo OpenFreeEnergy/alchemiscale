@@ -14,6 +14,7 @@ from alchemiscale.storage.models import (
     StrategyStatusEnum,
     StrategyTaskScalingEnum,
     ComputeManagerID,
+    ComputeManagerStateUpdate,
     ComputeServiceID,
 )
 from alchemiscale import ScopedKey
@@ -496,3 +497,9 @@ class TestComputeIDBase:
         bad_uuid = "Z676b919aa2064f2491343cb326ad127b"
         with pytest.raises(ValueError, match="Could not interpret the provided UUID"):
             cls("validname-" + bad_uuid)
+
+
+def test_state_update_events_capped():
+    ComputeManagerStateUpdate(events=["event"] * 20)
+    with pytest.raises(ValueError, match="events"):
+        ComputeManagerStateUpdate(events=["event"] * 21)

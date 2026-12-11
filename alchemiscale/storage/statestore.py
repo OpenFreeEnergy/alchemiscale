@@ -167,6 +167,15 @@ class Neo4jStore(AlchemiscaleStateStore):
         },
     }
 
+    # indexes applied to the database; key is node label, 'property' is the
+    # indexed property
+    indexes = {
+        "ComputeManagerError": {
+            "name": "compute_manager_error_name",
+            "property": "name",
+        },
+    }
+
     def __init__(self, settings: Neo4jStoreSettings):
         """Initialize Neo4jStore from settings.
 
@@ -248,6 +257,12 @@ class Neo4jStore(AlchemiscaleStateStore):
                 FOR (n:{label}) REQUIRE n.{values['property']} is unique
             """)
 
+        for label, values in self.indexes.items():
+            self.execute_query(f"""
+                CREATE INDEX {values['name']} IF NOT EXISTS
+                FOR (n:{label}) ON (n.{values['property']})
+            """)
+
     def check(self):
         """Check consistency of database.
 
@@ -274,6 +289,21 @@ class Neo4jStore(AlchemiscaleStateStore):
                     f"Constraint {constraint['name']} does not have expected form"
                 )
 
+        indexes = {
+            rec["name"]: rec for rec in self.execute_query("show indexes").records
+        }
+        for label, values in self.indexes.items():
+            index = indexes.get(values["name"])
+            if index is None:
+                raise Neo4JStoreError(f"Index {values['name']} is missing")
+            if not (
+                index["labelsOrTypes"] == [label]
+                and index["properties"] == [values["property"]]
+            ):
+                raise Neo4JStoreError(
+                    f"Index {index['name']} does not have expected form"
+                )
+
     def _store_check(self):
         """Check that the database is in a state that can be used by the API."""
         try:
@@ -290,6 +320,11 @@ class Neo4jStore(AlchemiscaleStateStore):
         for label, values in self.constraints.items():
             self.execute_query(f"""
                 DROP CONSTRAINT {values['name']} IF EXISTS
+            """)
+
+        for label, values in self.indexes.items():
+            self.execute_query(f"""
+                DROP INDEX {values['name']} IF EXISTS
             """)
 
     ## gufe object handling
@@ -1921,7 +1956,12 @@ class Neo4jStore(AlchemiscaleStateStore):
             # state that goes with it
             stale = self._lock_registration(name, tx=tx)
             if stale is not None:
-                self._note_pause_reset(stale, keep=error_history, tx=tx)
+                self._note_pause_reset(
+                    self._manager_registration_from_node(stale),
+                    "expired",
+                    keep=error_history,
+                    tx=tx,
+                )
             self._delete_computemanager_registration(name, tx=tx)
             node = Node(
                 "ComputeManagerRegistration", **compute_manager_registration.to_dict()
@@ -1991,30 +2031,49 @@ class Neo4jStore(AlchemiscaleStateStore):
                 # take the write lock, and check again: the registration may
                 # have been renewed, replaced or removed since it was read
                 node = self._lock_registration(name, tx=tx)
-                if node is not None and self._is_stale(
-                    self._manager_registration_from_node(node), expire_time
-                ):
-                    self._note_pause_reset(node, keep=error_history, tx=tx)
+                if node is None:
+                    continue
+                registration = self._manager_registration_from_node(node)
+                if self._is_stale(registration, expire_time):
+                    self._note_pause_reset(
+                        registration, "expired", keep=error_history, tx=tx
+                    )
                     self._delete_computemanager_registration(name, tx=tx)
 
         self.write_transaction(expire)
 
     @chainable
-    def _note_pause_reset(self, node, keep: int = 20, tx=None):
-        """Record in the error history that an expiring registration's pause
-        state is being dropped, if it has any."""
-        if node.get("status") != ComputeManagerStatus.DEGRADED and not node.get(
-            "backoff_seconds"
-        ):
+    def _note_pause_reset(
+        self,
+        registration: ComputeManagerRegistration,
+        how: str,
+        keep: int = 20,
+        tx=None,
+    ):
+        """Record in the error history that a registration being removed
+        takes its pause state with it, if it has any; ``how`` completes
+        "The registration ...".
+
+        A manager is paused while its ``pause_cause`` is set; its
+        ``backoff_seconds`` is pause state too, and may outlast the pause.
+
+        """
+        paused = registration.pause_cause is not None
+        if not paused and not registration.backoff_seconds:
             return
-        detail = "The registration expired, and its pause state was reset" + (
-            f"; it was paused: {node['detail']}" if node.get("detail") else ""
-        )
+        detail = f"The registration {how}, and its pause state was reset"
+        if paused:
+            detail += f"; it was paused ({registration.pause_cause})"
+            if (
+                registration.status == ComputeManagerStatus.DEGRADED
+                and registration.detail
+            ):
+                detail += f": {registration.detail}"
         self._record_compute_manager_error(
             ComputeManagerError(
-                name=node["name"],
+                name=registration.name,
                 time=datetime.datetime.now(tz=datetime.UTC),
-                status=node.get("status"),
+                status=registration.status,
                 detail=detail,
             ),
             keep=keep,
@@ -2060,7 +2119,7 @@ class Neo4jStore(AlchemiscaleStateStore):
 
     @chainable
     def clear_errored_computemanager(
-        self, compute_manager_id: ComputeManagerID, tx=None
+        self, compute_manager_id: ComputeManagerID, error_history: int = 20, tx=None
     ):
         """Remove a compute manager with an ERROR status.
 
@@ -2072,6 +2131,9 @@ class Neo4jStore(AlchemiscaleStateStore):
         compute_manager_id
             The compute manager ID string containing the name and the
             UUID.
+        error_history
+            Number of entries to keep in the manager's error history, which
+            records the reset of the registration's pause state.
 
         Raises
         ------
@@ -2080,13 +2142,17 @@ class Neo4jStore(AlchemiscaleStateStore):
         ComputeManagerStateError
             Raised when the registration does not have the ERROR status.
         """
-        status = self._get_live_registration(compute_manager_id, None, tx=tx).status
+        registration = self._get_live_registration(
+            compute_manager_id, None, lock=True, tx=tx
+        )
+        status = registration.status
         if status != ComputeManagerStatus.ERROR:
             raise ComputeManagerStateError(
                 f"Compute manager '{compute_manager_id}' has status {status}, not "
                 f"{ComputeManagerStatus.ERROR}"
             )
 
+        self._note_pause_reset(registration, "was cleared", keep=error_history, tx=tx)
         self._delete_computemanager_registration(compute_manager_id.name, tx=tx)
 
     def get_computemanager_instruction(
@@ -2367,6 +2433,9 @@ class Neo4jStore(AlchemiscaleStateStore):
         status = self._validate_compute_manager_status(status, detail, saturation)
         state_update = state_update or ComputeManagerStateUpdate()
 
+        # status and detail come as their own arguments, validated above, and
+        # would override them in the proposed registration if in the
+        # transition; they change under the same compare-and-set regardless
         invalid = set(state_update.transition) - (
             ComputeManagerRegistration.TRANSITION_FIELDS - {"status", "detail"}
         )
@@ -2468,9 +2537,13 @@ class Neo4jStore(AlchemiscaleStateStore):
         self, error: ComputeManagerError, keep: int = 20, tx=None
     ):
         """Record an error under a compute manager's name, keeping only the
-        ``keep`` most recent."""
-        # entries recorded in one update share a time, so a sequence number
-        # orders them
+        ``keep`` most recent.
+
+        Writers hold the lock on the name's registration, so ``seq`` is
+        assigned in commit order; ``time`` is taken before the lock, and only
+        informational.
+
+        """
         tx.run(
             """
             OPTIONAL MATCH (prev:ComputeManagerError {name: $name})
@@ -2488,7 +2561,7 @@ class Neo4jStore(AlchemiscaleStateStore):
         tx.run(
             """
             MATCH (e:ComputeManagerError {name: $name})
-            WITH e ORDER BY e.time DESC, e.seq DESC
+            WITH e ORDER BY e.seq DESC
             SKIP $keep
             DELETE e
             """,
@@ -2511,7 +2584,7 @@ class Neo4jStore(AlchemiscaleStateStore):
             tx.run(
                 """
                 MATCH (e:ComputeManagerError {name: $name})
-                RETURN e ORDER BY e.time DESC, e.seq DESC
+                RETURN e ORDER BY e.seq DESC
                 """,
                 name=name,
             )
