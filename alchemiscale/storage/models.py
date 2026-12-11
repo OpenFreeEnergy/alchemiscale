@@ -15,7 +15,7 @@ import hashlib
 
 from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, PositiveInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
 from gufe.tokenization import GufeTokenizable, GufeKey
 
 from ..models import ScopedKey, Scope
@@ -203,7 +203,8 @@ class ComputeManagerError(BaseModel):
     independently of its registration.
 
     Besides errors, the history records events in the manager's pause and
-    recovery, such as a probe passing, with the status reported alongside.
+    recovery, with the status reported alongside: events sent with an applied
+    state transition, and the reset of a removed registration's pause state.
 
     """
 
@@ -306,8 +307,9 @@ class ComputeManagerStateUpdate(BaseModel):
     #: ``None`` applies the status unconditionally
     expected_version: int | None = None
     #: descriptions of events in the manager's pause and recovery, recorded
-    #: in its error history if the transition is applied
-    events: list[str] = []
+    #: in its error history if the transition is applied; at most 20, the
+    #: default length of the history
+    events: list[str] = Field([], max_length=20)
 
     def to_dict(self):
         return self.model_dump(mode="json")

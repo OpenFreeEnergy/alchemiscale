@@ -249,8 +249,9 @@ Inspecting a compute manager
 ============================
 
 Each time a compute manager's status changes to ``DEGRADED`` or ``ERROR``, or its detail changes, the error is recorded under the manager's name.
-The history also records events in the manager's pause and recovery, such as a probe passing or failing, and a registration expiring while paused, which resets its pause state.
-The most recent entries are kept, ``ALCHEMISCALE_COMPUTE_API_MANAGER_ERROR_HISTORY`` of them (20 by default), independently of the registration, so they remain readable after it expires or is replaced; older entries are deleted as new ones are recorded.
+The history also records a registration being removed while it holds pause state, by expiring, being replaced, or being cleared, which resets that state.
+The manager also records events in its pause and recovery, such as a probe passing or failing; these are sent with a state update, in ``ComputeManagerStateUpdate.events``, at most 20 per update, and recorded if the update's transition is applied.
+The most recent entries are kept, ``ALCHEMISCALE_COMPUTE_API_MANAGER_ERROR_HISTORY`` of them (20 by default; 0 keeps none), independently of the registration, so they remain readable after it expires or is replaced; older entries are deleted as new ones are recorded.
 
 To see a compute manager's registration, its shared pause state, the identities that registered it, the number of jobs that failed since the last sign of health, and its recent errors and events::
 

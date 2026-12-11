@@ -502,3 +502,68 @@ class TestComputeManagerStatus:
         ].registration
         assert registration.backoff_until < later
         assert registration.probe_job is None
+
+    def test_status_records_errors(self, n4js_preloaded, compute_manager_client):
+        # 0.8 managers report through /status, which records errors too
+        compute_manager_id = compute_manager_client.register(
+            ComputeManagerID.new_from_name("testmanager")
+        )
+        for status, detail in [
+            (ComputeManagerStatus.DEGRADED, "slow"),
+            (ComputeManagerStatus.DEGRADED, "slow"),
+            (ComputeManagerStatus.OK, None),
+            (ComputeManagerStatus.ERROR, "broken"),
+        ]:
+            compute_manager_client.update_status(
+                compute_manager_id,
+                status,
+                detail=detail,
+                saturation=None if status == ComputeManagerStatus.ERROR else 0,
+            )
+
+        errors = compute_manager_client.get_status("testmanager")["errors"]
+        assert [(e.status, e.detail) for e in errors] == [
+            ("ERROR", "broken"),
+            ("DEGRADED", "slow"),
+        ]
+
+    def test_state_events(self, n4js_preloaded, compute_manager_client):
+        compute_manager_id = compute_manager_client.register(
+            ComputeManagerID.new_from_name("testmanager")
+        )
+
+        # events are dropped with a transition that isn't applied
+        applied, _ = compute_manager_client.update_state(
+            compute_manager_id,
+            ComputeManagerStatus.OK,
+            saturation=0,
+            state_update=ComputeManagerStateUpdate(
+                expected_version=99, events=["Probe passed"]
+            ),
+        )
+        assert not applied
+        assert compute_manager_client.get_status("testmanager")["errors"] == []
+
+        applied, _ = compute_manager_client.update_state(
+            compute_manager_id,
+            ComputeManagerStatus.OK,
+            saturation=0,
+            state_update=ComputeManagerStateUpdate(
+                expected_version=0, events=["Probe passed"]
+            ),
+        )
+        assert applied
+        errors = compute_manager_client.get_status("testmanager")["errors"]
+        assert [(e.status, e.detail) for e in errors] == [("OK", "Probe passed")]
+
+        # too many events are rejected, not an error on the server
+        with pytest.raises(client.AlchemiscaleComputeManagerClientError) as excinfo:
+            compute_manager_client._post_resource(
+                f"/computemanager/{compute_manager_id}/state",
+                {
+                    "status": "OK",
+                    "saturation": 0,
+                    "state_update": {"events": ["event"] * 21},
+                },
+            )
+        assert excinfo.value.status_code == 422
