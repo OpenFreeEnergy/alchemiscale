@@ -1998,10 +1998,15 @@ class Neo4jStore(AlchemiscaleStateStore):
         """
 
     def expire_computemanager_registrations(
-        self, expire_time: datetime.datetime, error_history: int = 20
+        self,
+        expire_time: datetime.datetime,
+        error_history: int = 20,
+        error_history_retention: datetime.timedelta = datetime.timedelta(days=30),
     ):
         """Remove compute manager registrations whose last status update is
-        older than ``expire_time``, whatever their status.
+        older than ``expire_time``, whatever their status, and the error
+        histories of names abandoned for longer than
+        ``error_history_retention``.
 
         The pause state of a paused manager goes with its registration; the
         reset is recorded in its error history.
@@ -2012,6 +2017,9 @@ class Neo4jStore(AlchemiscaleStateStore):
             Registrations last updated before this time are removed.
         error_history
             Number of entries to keep in each manager's error history.
+        error_history_retention
+            The error history of a name with no registration is removed once
+            its most recent entry is older than this.
 
         """
         query = """
@@ -2040,6 +2048,26 @@ class Neo4jStore(AlchemiscaleStateStore):
                     )
                     self._delete_computemanager_registration(name, tx=tx)
 
+            # every writer to a name's history holds the lock on its
+            # registration, so no entries are being recorded under a name
+            # without one; only old entries are deleted, in case a manager
+            # registers under it and records one meanwhile
+            tx.run(
+                """
+                MATCH (e:ComputeManagerError)
+                WITH e.name AS name, max(e.time) AS newest
+                WHERE newest < datetime($reap_time)
+                  AND NOT EXISTS {
+                    MATCH (:ComputeManagerRegistration {name: name})
+                  }
+                MATCH (e:ComputeManagerError {name: name})
+                WHERE e.time < datetime($reap_time)
+                DELETE e
+                """,
+                reap_time=reap_time.isoformat(),
+            )
+
+        reap_time = datetime.datetime.now(tz=datetime.UTC) - error_history_retention
         self.write_transaction(expire)
 
     @chainable
