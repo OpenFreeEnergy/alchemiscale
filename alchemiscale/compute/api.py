@@ -617,10 +617,13 @@ def _update_compute_manager_status(
         raise _compute_manager_http_exception(e)
 
     # remove registrations no instance has renewed, including this one's
-    # predecessors under other names
+    # predecessors under other names, and long-abandoned error histories
     n4js.expire_computemanager_registrations(
         expire_time,
         error_history=settings.ALCHEMISCALE_COMPUTE_API_MANAGER_ERROR_HISTORY,
+        error_history_retention=timedelta(
+            days=settings.ALCHEMISCALE_COMPUTE_API_MANAGER_ERROR_HISTORY_RETENTION_DAYS
+        ),
     )
 
     return result

@@ -4302,6 +4302,60 @@ class TestNeo4jStore(TestStateStore):
             assert overview["state"] is None
             assert len(overview["errors"]) == 3
 
+        def test_error_history_retention(self, n4js: Neo4jStore):
+            now = datetime.datetime.now(tz=datetime.UTC)
+            ids = {}
+            for name in ("old", "recent", "live", "partly"):
+                ids[name] = n4js.register_computemanager(
+                    self.compute_manager_registration_from_name(name)
+                )
+                for i in range(2):
+                    n4js.update_compute_manager_status(
+                        ids[name], ComputeManagerStatus.DEGRADED, f"paused {i}", 0
+                    )
+
+            def age(name, days, seq=None):
+                n4js.execute_query(
+                    """
+                    MATCH (e:ComputeManagerError {name: $name})
+                    WHERE $seq IS NULL OR e.seq = $seq
+                    SET e.time = datetime($time)
+                    """,
+                    name=name,
+                    seq=seq,
+                    time=(now - timedelta(days=days)).isoformat(),
+                )
+
+            age("old", 31)
+            age("recent", 29)
+            age("live", 31)
+            # a history is kept while its most recent entry is
+            age("partly", 31, seq=1)
+            age("partly", 2, seq=2)
+
+            # expire all but the live registration
+            for name in ("old", "recent", "partly"):
+                n4js.update_compute_manager_status(
+                    ids[name],
+                    ComputeManagerStatus.OK,
+                    saturation=0,
+                    update_time=now - timedelta(hours=2),
+                )
+            n4js.expire_computemanager_registrations(now - timedelta(hours=1))
+            assert self.confirm_is_registered(n4js, ids["live"])
+
+            assert n4js.get_compute_manager_errors("old") == []
+            for name in ("recent", "live", "partly"):
+                assert len(n4js.get_compute_manager_errors(name)) == 2
+
+            # the retention period is configurable
+            n4js.expire_computemanager_registrations(
+                now - timedelta(hours=1), error_history_retention=timedelta(days=1)
+            )
+            assert n4js.get_compute_manager_errors("recent") == []
+            assert n4js.get_compute_manager_errors("partly") == []
+            assert len(n4js.get_compute_manager_errors("live")) == 2
+
         def test_events(self, n4js: Neo4jStore):
             cmr = self.compute_manager_registration_from_name("testmanager")
             compute_manager_id = n4js.register_computemanager(cmr)
