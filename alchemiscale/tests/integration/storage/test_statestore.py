@@ -4830,7 +4830,7 @@ class TestNeo4jStore(TestStateStore):
                 for replace in (True, False):
                     stale_id, expire_time = self.make_stale(n4js)
                     cmr = self.compute_manager_registration_from_name("testmanager")
-                    results = self.run_concurrently(
+                    results = run_concurrently(
                         lambda: self.create_compute_service(n4js, stale_id),
                         (
                             (
