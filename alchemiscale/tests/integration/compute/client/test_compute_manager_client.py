@@ -431,3 +431,123 @@ class TestComputeManagerRegistrationStates:
         )
         assert not applied
         assert after.registration.status == ComputeManagerStatus.DEGRADED
+
+
+class TestComputeManagerStatus:
+    def test_get_status(self, n4js_preloaded, compute_manager_client):
+        # nothing known about the name
+        status = compute_manager_client.get_status("testmanager")
+        assert status == {
+            "name": "testmanager",
+            "state": None,
+            "expired": False,
+            "failure_count": None,
+            "errors": [],
+        }
+
+        compute_manager_id = compute_manager_client.register(
+            ComputeManagerID.new_from_name("testmanager")
+        )
+        compute_manager_client.update_status(
+            compute_manager_id, ComputeManagerStatus.ERROR, detail="broken"
+        )
+
+        status = compute_manager_client.get_status("testmanager")
+        assert status["state"].registration.status == ComputeManagerStatus.ERROR
+        assert status["state"].registration.detail == "broken"
+        assert [e.detail for e in status["errors"]] == ["broken"]
+        assert status["failure_count"] == 0
+        assert status["state"].registration.identities == [
+            compute_manager_client.identifier
+        ]
+
+        # an invalid name
+        with pytest.raises(client.AlchemiscaleComputeManagerClientError) as excinfo:
+            compute_manager_client.get_status("1nvalid-name")
+        assert excinfo.value.status_code == 422
+
+    def test_status_records_errors(self, n4js_preloaded, compute_manager_client):
+        # 0.8 managers report through /status, which records errors too
+        compute_manager_id = compute_manager_client.register(
+            ComputeManagerID.new_from_name("testmanager")
+        )
+        for status, detail in [
+            (ComputeManagerStatus.DEGRADED, "slow"),
+            (ComputeManagerStatus.DEGRADED, "slow"),
+            (ComputeManagerStatus.OK, None),
+            (ComputeManagerStatus.ERROR, "broken"),
+        ]:
+            compute_manager_client.update_status(
+                compute_manager_id,
+                status,
+                detail=detail,
+                saturation=None if status == ComputeManagerStatus.ERROR else 0,
+            )
+
+        errors = compute_manager_client.get_status("testmanager")["errors"]
+        assert [(e.status, e.detail) for e in errors] == [
+            ("ERROR", "broken"),
+            ("DEGRADED", "slow"),
+        ]
+
+    def test_status_reaps_abandoned_errors(
+        self, n4js_preloaded, compute_manager_client
+    ):
+        # a status update removes the error histories of names abandoned for
+        # longer than ALCHEMISCALE_COMPUTE_API_MANAGER_ERROR_HISTORY_RETENTION_DAYS
+        n4js_preloaded.execute_query("""
+            UNWIND [["abandoned", 31], ["recent", 29]] AS entry
+            CREATE (:ComputeManagerError {
+                name: entry[0], seq: 1, status: "ERROR", detail: "broken",
+                time: datetime() - duration({days: entry[1]})
+            })
+            """)
+        compute_manager_id = compute_manager_client.register(
+            ComputeManagerID.new_from_name("testmanager")
+        )
+        compute_manager_client.update_status(
+            compute_manager_id, ComputeManagerStatus.OK, saturation=0
+        )
+        assert compute_manager_client.get_status("abandoned")["errors"] == []
+        assert len(compute_manager_client.get_status("recent")["errors"]) == 1
+
+    def test_state_events(self, n4js_preloaded, compute_manager_client):
+        compute_manager_id = compute_manager_client.register(
+            ComputeManagerID.new_from_name("testmanager")
+        )
+
+        # events are dropped with a transition that isn't applied
+        applied, _ = compute_manager_client.update_state(
+            compute_manager_id,
+            ComputeManagerStatus.OK,
+            saturation=0,
+            state_update=ComputeManagerStateUpdate(
+                expected_version=99, events=["Probe passed"]
+            ),
+        )
+        assert not applied
+        assert compute_manager_client.get_status("testmanager")["errors"] == []
+
+        applied, _ = compute_manager_client.update_state(
+            compute_manager_id,
+            ComputeManagerStatus.OK,
+            saturation=0,
+            state_update=ComputeManagerStateUpdate(
+                expected_version=0, events=["Probe passed"]
+            ),
+        )
+        assert applied
+        errors = compute_manager_client.get_status("testmanager")["errors"]
+        assert [(e.status, e.detail) for e in errors] == [("OK", "Probe passed")]
+
+        # too many events are rejected, not an error on the server
+        with pytest.raises(client.AlchemiscaleComputeManagerClientError) as excinfo:
+            compute_manager_client._post_resource(
+                f"/computemanager/{compute_manager_id}/state",
+                {
+                    "status": "OK",
+                    "saturation": 0,
+                    "state_update": {"events": ["event"] * 21},
+                },
+            )
+        assert excinfo.value.status_code == 422

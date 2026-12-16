@@ -245,6 +245,23 @@ The compute API logs a warning whenever either is used, or the setting is set.
 
 The compute manager endpoints return a 404 when the manager isn't registered, and a 422 when the request conflicts with the registration's state.
 
+Inspecting a compute manager
+============================
+
+Each time a compute manager's status changes to ``DEGRADED`` or ``ERROR``, or its detail changes, the error is recorded under the manager's name.
+The history also records a registration being removed while it holds pause state, by expiring, being replaced, or being cleared, which resets that state.
+The compute API also accepts events in the manager's pause and recovery with a state update, in ``ComputeManagerStateUpdate.events``, at most 20 per update, and records them if the update's transition is applied.
+The most recent entries are kept, ``ALCHEMISCALE_COMPUTE_API_MANAGER_ERROR_HISTORY`` of them (20 by default; 0 keeps none), independently of the registration, so they remain readable after it expires or is replaced; older entries are deleted as new ones are recorded.
+Once a name has no registration, its history is deleted when its most recent entry is older than ``ALCHEMISCALE_COMPUTE_API_MANAGER_ERROR_HISTORY_RETENTION_DAYS`` (30 by default), so the histories of managers no longer in use don't accumulate.
+
+To see a compute manager's registration, its shared pause state, the identities that registered it, the number of jobs that failed since the last sign of health, and its recent errors and events::
+
+    $ alchemiscale compute manager status <name> --api-url <compute API URL> \
+          --identifier <compute identity> --key <key>
+
+``--api-url``, ``--identifier`` and ``--key`` can also be set with the ``ALCHEMISCALE_URL``, ``ALCHEMISCALE_ID`` and ``ALCHEMISCALE_KEY`` environment variables, and ``--json`` prints the result as JSON.
+The same is available from ``AlchemiscaleComputeManagerClient.get_status``, and from ``GET /computemanager/{name}`` on the compute API.
+
 Before registering, a compute manager checks the alchemiscale version the server reports from its ``/info`` endpoint.
 If the server is older than the oldest version the manager supports, the manager exits with a message naming both versions.
 Upgrade the server before upgrading compute managers.

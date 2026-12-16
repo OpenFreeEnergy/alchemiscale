@@ -39,6 +39,7 @@ from .models import (
     ComputeManagerInstruction,
     ComputeManagerStatus,
     ComputeManagerID,
+    ComputeManagerError,
     ComputeManagerJobRecord,
     ComputeManagerState,
     ComputeManagerStateUpdate,
@@ -166,6 +167,15 @@ class Neo4jStore(AlchemiscaleStateStore):
         },
     }
 
+    # indexes applied to the database; key is node label, 'property' is the
+    # indexed property
+    indexes = {
+        "ComputeManagerError": {
+            "name": "compute_manager_error_name",
+            "property": "name",
+        },
+    }
+
     def __init__(self, settings: Neo4jStoreSettings):
         """Initialize Neo4jStore from settings.
 
@@ -247,6 +257,12 @@ class Neo4jStore(AlchemiscaleStateStore):
                 FOR (n:{label}) REQUIRE n.{values['property']} is unique
             """)
 
+        for label, values in self.indexes.items():
+            self.execute_query(f"""
+                CREATE INDEX {values['name']} IF NOT EXISTS
+                FOR (n:{label}) ON (n.{values['property']})
+            """)
+
     def check(self):
         """Check consistency of database.
 
@@ -273,6 +289,21 @@ class Neo4jStore(AlchemiscaleStateStore):
                     f"Constraint {constraint['name']} does not have expected form"
                 )
 
+        indexes = {
+            rec["name"]: rec for rec in self.execute_query("show indexes").records
+        }
+        for label, values in self.indexes.items():
+            index = indexes.get(values["name"])
+            if index is None:
+                raise Neo4JStoreError(f"Index {values['name']} is missing")
+            if not (
+                index["labelsOrTypes"] == [label]
+                and index["properties"] == [values["property"]]
+            ):
+                raise Neo4JStoreError(
+                    f"Index {index['name']} does not have expected form"
+                )
+
     def _store_check(self):
         """Check that the database is in a state that can be used by the API."""
         try:
@@ -289,6 +320,11 @@ class Neo4jStore(AlchemiscaleStateStore):
         for label, values in self.constraints.items():
             self.execute_query(f"""
                 DROP CONSTRAINT {values['name']} IF EXISTS
+            """)
+
+        for label, values in self.indexes.items():
+            self.execute_query(f"""
+                DROP INDEX {values['name']} IF EXISTS
             """)
 
     ## gufe object handling
@@ -1813,6 +1849,7 @@ class Neo4jStore(AlchemiscaleStateStore):
         compute_manager_registration: ComputeManagerRegistration,
         expire_time: datetime.datetime | None = None,
         identity: str | None = None,
+        error_history: int = 20,
     ) -> ComputeManagerID:
         """Register a compute manager, or join its existing registration.
 
@@ -1835,6 +1872,9 @@ class Neo4jStore(AlchemiscaleStateStore):
         identity
             The identifier of the ``CredentialedComputeIdentity``
             registering; recorded in the registration's ``identities``.
+        error_history
+            Number of entries to keep in the manager's error history, which
+            records the reset of a replaced registration's pause state.
 
         Returns
         -------
@@ -1881,7 +1921,16 @@ class Neo4jStore(AlchemiscaleStateStore):
                 )
                 return registration.to_compute_manager_id()
 
-            # a stale registration, if any, is replaced
+            # a stale registration, if any, is replaced; record any pause
+            # state that goes with it
+            stale = self._lock_registration(name, tx=tx)
+            if stale is not None:
+                self._note_pause_reset(
+                    self._manager_registration_from_node(stale),
+                    "expired",
+                    keep=error_history,
+                    tx=tx,
+                )
             self._delete_computemanager_registration(name, tx=tx)
             node = Node(
                 "ComputeManagerRegistration", **compute_manager_registration.to_dict()
@@ -1917,14 +1966,29 @@ class Neo4jStore(AlchemiscaleStateStore):
 
         """
 
-    def expire_computemanager_registrations(self, expire_time: datetime.datetime):
+    def expire_computemanager_registrations(
+        self,
+        expire_time: datetime.datetime,
+        error_history: int = 20,
+        error_history_retention: datetime.timedelta = datetime.timedelta(days=30),
+    ):
         """Remove compute manager registrations whose last status update is
-        older than ``expire_time``, whatever their status.
+        older than ``expire_time``, whatever their status, and the error
+        histories of names abandoned for longer than
+        ``error_history_retention``.
+
+        The pause state of a paused manager goes with its registration; the
+        reset is recorded in its error history.
 
         Parameters
         ----------
         expire_time
             Registrations last updated before this time are removed.
+        error_history
+            Number of entries to keep in each manager's error history.
+        error_history_retention
+            The error history of a name with no registration is removed once
+            its most recent entry is older than this.
 
         """
         query = """
@@ -1944,12 +2008,74 @@ class Neo4jStore(AlchemiscaleStateStore):
                 # take the write lock, and check again: the registration may
                 # have been renewed, replaced or removed since it was read
                 node = self._lock_registration(name, tx=tx)
-                if node is not None and self._is_stale(
-                    self._manager_registration_from_node(node), expire_time
-                ):
+                if node is None:
+                    continue
+                registration = self._manager_registration_from_node(node)
+                if self._is_stale(registration, expire_time):
+                    self._note_pause_reset(
+                        registration, "expired", keep=error_history, tx=tx
+                    )
                     self._delete_computemanager_registration(name, tx=tx)
 
+            # every writer to a name's history holds the lock on its
+            # registration, so no entries are being recorded under a name
+            # without one; only old entries are deleted, in case a manager
+            # registers under it and records one meanwhile
+            tx.run(
+                """
+                MATCH (e:ComputeManagerError)
+                WITH e.name AS name, max(e.time) AS newest
+                WHERE newest < datetime($reap_time)
+                  AND NOT EXISTS {
+                    MATCH (:ComputeManagerRegistration {name: name})
+                  }
+                MATCH (e:ComputeManagerError {name: name})
+                WHERE e.time < datetime($reap_time)
+                DELETE e
+                """,
+                reap_time=reap_time.isoformat(),
+            )
+
+        reap_time = datetime.datetime.now(tz=datetime.UTC) - error_history_retention
         self.write_transaction(expire)
+
+    @chainable
+    def _note_pause_reset(
+        self,
+        registration: ComputeManagerRegistration,
+        how: str,
+        keep: int = 20,
+        tx=None,
+    ):
+        """Record in the error history that a registration being removed
+        takes its pause state with it, if it has any; ``how`` completes
+        "The registration ...".
+
+        A manager is paused while its ``pause_cause`` is set; its
+        ``backoff_seconds`` is pause state too, and may outlast the pause.
+
+        """
+        paused = registration.pause_cause is not None
+        if not paused and not registration.backoff_seconds:
+            return
+        detail = f"The registration {how}, and its pause state was reset"
+        if paused:
+            detail += f"; it was paused ({registration.pause_cause})"
+            if (
+                registration.status == ComputeManagerStatus.DEGRADED
+                and registration.detail
+            ):
+                detail += f": {registration.detail}"
+        self._record_compute_manager_error(
+            ComputeManagerError(
+                name=registration.name,
+                time=datetime.datetime.now(tz=datetime.UTC),
+                status=registration.status,
+                detail=detail,
+            ),
+            keep=keep,
+            tx=tx,
+        )
 
     @chainable
     def get_compute_manager_id(self, name: str, tx=None) -> ComputeManagerID:
@@ -1990,7 +2116,7 @@ class Neo4jStore(AlchemiscaleStateStore):
 
     @chainable
     def clear_errored_computemanager(
-        self, compute_manager_id: ComputeManagerID, tx=None
+        self, compute_manager_id: ComputeManagerID, error_history: int = 20, tx=None
     ):
         """Remove a compute manager with an ERROR status.
 
@@ -2002,6 +2128,9 @@ class Neo4jStore(AlchemiscaleStateStore):
         compute_manager_id
             The compute manager ID string containing the name and the
             UUID.
+        error_history
+            Number of entries to keep in the manager's error history, which
+            records the reset of the registration's pause state.
 
         Raises
         ------
@@ -2010,13 +2139,17 @@ class Neo4jStore(AlchemiscaleStateStore):
         ComputeManagerStateError
             Raised when the registration does not have the ERROR status.
         """
-        status = self._get_live_registration(compute_manager_id, None, tx=tx).status
+        registration = self._get_live_registration(
+            compute_manager_id, None, lock=True, tx=tx
+        )
+        status = registration.status
         if status != ComputeManagerStatus.ERROR:
             raise ComputeManagerStateError(
                 f"Compute manager '{compute_manager_id}' has status {status}, not "
                 f"{ComputeManagerStatus.ERROR}"
             )
 
+        self._note_pause_reset(registration, "was cleared", keep=error_history, tx=tx)
         self._delete_computemanager_registration(compute_manager_id.name, tx=tx)
 
     def get_computemanager_instruction(
@@ -2224,6 +2357,7 @@ class Neo4jStore(AlchemiscaleStateStore):
         update_time: datetime.datetime | None = None,
         expire_time: datetime.datetime | None = None,
         state_update: ComputeManagerStateUpdate | None = None,
+        error_history: int = 20,
     ) -> tuple[bool, ComputeManagerState]:
         """Update the status of a compute manager, renewing its registration,
         and merge changes into its shared state.
@@ -2273,6 +2407,11 @@ class Neo4jStore(AlchemiscaleStateStore):
         state_update
             Changes to merge into the manager's shared state.
 
+        error_history
+            When the status or detail changes to a DEGRADED or ERROR one,
+            the error is recorded under the manager's name, and only the
+            ``error_history`` most recent errors are kept.
+
         Returns
         -------
         applied
@@ -2291,6 +2430,9 @@ class Neo4jStore(AlchemiscaleStateStore):
         status = self._validate_compute_manager_status(status, detail, saturation)
         state_update = state_update or ComputeManagerStateUpdate()
 
+        # status and detail come as their own arguments, validated above, and
+        # would override them in the proposed registration if in the
+        # transition; they change under the same compare-and-set regardless
         invalid = set(state_update.transition) - (
             ComputeManagerRegistration.TRANSITION_FIELDS - {"status", "detail"}
         )
@@ -2327,6 +2469,32 @@ class Neo4jStore(AlchemiscaleStateStore):
                     if proposed[field] != current[field]
                 }
 
+                if status != ComputeManagerStatus.OK and (
+                    "status" in changes or "detail" in changes
+                ):
+                    self._record_compute_manager_error(
+                        ComputeManagerError(
+                            name=compute_manager_id.name,
+                            time=now,
+                            status=status.value,
+                            detail=detail,
+                        ),
+                        keep=error_history,
+                        tx=tx,
+                    )
+
+                for event in state_update.events:
+                    self._record_compute_manager_error(
+                        ComputeManagerError(
+                            name=compute_manager_id.name,
+                            time=now,
+                            status=status.value,
+                            detail=event,
+                        ),
+                        keep=error_history,
+                        tx=tx,
+                    )
+
             last_healthy_at = state_update.last_healthy_at
             tx.run(
                 """
@@ -2360,6 +2528,117 @@ class Neo4jStore(AlchemiscaleStateStore):
             return applied, self.get_compute_manager_state(compute_manager_id, tx=tx)
 
         return self.write_transaction(update)
+
+    @chainable
+    def _record_compute_manager_error(
+        self, error: ComputeManagerError, keep: int = 20, tx=None
+    ):
+        """Record an error under a compute manager's name, keeping only the
+        ``keep`` most recent.
+
+        Writers hold the lock on the name's registration, so ``seq`` is
+        assigned in commit order; ``time`` is taken before the lock, and only
+        informational.
+
+        """
+        tx.run(
+            """
+            OPTIONAL MATCH (prev:ComputeManagerError {name: $name})
+            WITH coalesce(max(prev.seq), 0) AS last
+            CREATE (:ComputeManagerError {
+                name: $name, time: datetime($time), seq: last + 1,
+                status: $status, detail: $detail
+            })
+            """,
+            name=error.name,
+            time=error.time.isoformat(),
+            status=error.status,
+            detail=error.detail,
+        )
+        tx.run(
+            """
+            MATCH (e:ComputeManagerError {name: $name})
+            WITH e ORDER BY e.seq DESC
+            SKIP $keep
+            DELETE e
+            """,
+            name=error.name,
+            keep=keep,
+        )
+
+    @chainable
+    def get_compute_manager_errors(
+        self, name: str, tx=None
+    ) -> list[ComputeManagerError]:
+        """Return the errors recorded under a compute manager's name, most
+        recent first.
+
+        Errors are kept independently of the manager's registration, so they
+        outlive its expiry or replacement.
+
+        """
+        records = (
+            tx.run(
+                """
+                MATCH (e:ComputeManagerError {name: $name})
+                RETURN e ORDER BY e.seq DESC
+                """,
+                name=name,
+            )
+            .to_eager_result()
+            .records
+        )
+        errors = []
+        for record in records:
+            props = dict(record["e"])
+            props["time"] = props["time"].to_native()
+            errors.append(ComputeManagerError.from_dict(props))
+        return errors
+
+    def get_compute_manager_overview(
+        self, name: str, expire_time: datetime.datetime | None = None
+    ) -> dict:
+        """Return what is known about the compute manager ``name``.
+
+        Returns
+        -------
+        A dict with ``"name"``; ``"state"``, the manager's
+        :class:`ComputeManagerState` in dict form, or ``None`` if it isn't
+        registered; ``"expired"``, whether that registration is stale;
+        ``"failure_count"``, the number of jobs that failed with a WORKLOAD
+        failure since the last sign of health, or ``None`` if it isn't
+        registered; and ``"errors"``, its recent errors in dict form, most
+        recent first.
+
+        """
+        with self.transaction() as tx:
+            state = None
+            expired = False
+            failure_count = None
+            try:
+                state = self.get_compute_manager_state(
+                    ComputeManagerID.new_from_name(name), tx=tx
+                )
+            except ComputeManagerNotFoundError:
+                pass
+            else:
+                expired = self._is_stale(state.registration, expire_time)
+                # failures from before the last sign of health are removed
+                # as it is recorded
+                failure_count = sum(
+                    1
+                    for record in state.records_of(JobRecordKind.FAILURE).values()
+                    if record.failure_kind == "WORKLOAD"
+                )
+            errors = self.get_compute_manager_errors(name, tx=tx)
+
+        return {
+            "name": name,
+            "state": state.to_dict() if state is not None else None,
+            "expired": expired,
+            "failure_count": failure_count,
+            "errors": [error.to_dict() for error in errors],
+        }
 
     @chainable
     def _merge_job_records(

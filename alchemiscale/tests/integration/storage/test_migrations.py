@@ -1,6 +1,7 @@
 import datetime
 
 from alchemiscale.migrations import v08_to_v09
+from alchemiscale.storage.models import ComputeManagerError
 from alchemiscale.storage.statestore import Neo4jStore
 
 
@@ -82,8 +83,13 @@ def test_v08_to_v09(n4jstore_settings):
         assert not n4js.execute_query("MATCH ()-[rel:MANAGES]->() RETURN rel").records
         assert n4js.check() is None
 
+        # the ERROR registration's detail is in the error history
+        errors = n4js.get_compute_manager_errors("errored")
+        assert [(e.status, e.detail) for e in errors] == [("ERROR", "broken")]
+
         # running it again changes nothing
         v08_to_v09.migrate(n4js)
+        assert len(n4js.get_compute_manager_errors("errored")) == 1
         assert (
             len(
                 n4js.execute_query(
@@ -92,6 +98,64 @@ def test_v08_to_v09(n4jstore_settings):
             )
             == 2
         )
+    finally:
+        n4js.reset()
+        n4js.initialize()
+        n4js.close()
+
+
+def test_v08_to_v09_error_history(n4jstore_settings):
+    n4js = Neo4jStore(n4jstore_settings)
+    try:
+        n4js.reset()
+
+        now = datetime.datetime.now(tz=datetime.UTC)
+        create = """
+        CREATE (:ComputeManagerRegistration {
+            name: $name, uuid: $uuid, status: "ERROR", detail: $detail,
+            saturation: 0.0, registered: datetime($time),
+            last_status_update: datetime($time)
+        })
+        """
+        for name, uuid, detail, age in [
+            ("nodetail", "a" * 32, None, 10),
+            ("twice", "b" * 32, "first", 20),
+            ("twice", "c" * 32, "second", 10),
+            ("trimmed", "d" * 32, "broken", 10),
+        ]:
+            n4js.execute_query(
+                create,
+                name=name,
+                uuid=uuid,
+                detail=detail,
+                time=(now - datetime.timedelta(minutes=age)).isoformat(),
+            )
+
+        v08_to_v09.migrate(n4js)
+
+        def history(name):
+            return [e.detail for e in n4js.get_compute_manager_errors(name)]
+
+        # an ERROR registration without a detail is recorded with an empty
+        # one, and duplicates under one name in the order they were updated
+        assert history("nodetail") == [""]
+        assert history("twice") == ["second", "first"]
+        assert history("trimmed") == ["broken"]
+
+        # the server records more, trimming the migrated entry
+        n4js._record_compute_manager_error(
+            ComputeManagerError(
+                name="trimmed", time=now, status="DEGRADED", detail="later"
+            ),
+            keep=1,
+        )
+        assert history("trimmed") == ["later"]
+
+        # running it again adds nothing, even back
+        v08_to_v09.migrate(n4js)
+        assert history("nodetail") == [""]
+        assert history("twice") == ["second", "first"]
+        assert history("trimmed") == ["later"]
     finally:
         n4js.reset()
         n4js.initialize()
