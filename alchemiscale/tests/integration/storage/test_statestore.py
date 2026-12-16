@@ -4455,7 +4455,7 @@ class TestNeo4jStore(TestStateStore):
             compute_manager_id = n4js.register_computemanager(cmr)
             now = datetime.datetime.now(tz=datetime.UTC)
             writers = 6
-            results = self.run_concurrently(
+            results = run_concurrently(
                 *(
                     lambda i=i: n4js.update_compute_manager_status(
                         compute_manager_id,
