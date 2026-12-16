@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import datetime
 from importlib.metadata import version
 import logging
+import math
 import time
 
 from packaging.version import InvalidVersion, Version
@@ -332,14 +333,12 @@ class ComputeManager:
 
         The formula:
 
-            ``min(num_tasks, max_submit_per_cycle, remaining_capacity)
-            // claim_limit``
+            ``min(ceil(num_tasks / claim_limit), max_submit_per_cycle,
+            remaining_capacity)``
 
-        with a floor of one when the cycle has decided we should be scaling
-        up (i.e. ``num_tasks > 0`` and ``remaining_capacity > 0``). The
-        floor handles the case where the ``claim_limit`` divide collapses
-        to zero (e.g. a single task with ``claim_limit=2``): rather than
-        stalling, create one service and let the next cycle catch up.
+        Each compute service claims up to ``claim_limit`` tasks at a time, so
+        only the number of tasks is divided by it; the other two limits
+        already count compute services.
 
         Parameters
         ----------
@@ -359,20 +358,14 @@ class ComputeManager:
         if remaining_capacity <= 0 or num_tasks <= 0:
             return 0
 
-        jobs = min(
-            num_tasks,
-            self.settings.max_submit_per_cycle,
-            remaining_capacity,
-        )
-
         # Each compute service claims up to claim_limit tasks at a time, so
         # we need fewer services than tasks to cover the queue.
         # ``claim_limit`` is validated as PositiveInt at config load.
-        jobs //= self.service_settings.claim_limit
-
-        # Floor at one: the parent has decided we should scale up, so create
-        # at least one service even if the divide collapsed to zero.
-        return jobs or 1
+        return min(
+            math.ceil(num_tasks / self.service_settings.claim_limit),
+            self.settings.max_submit_per_cycle,
+            remaining_capacity,
+        )
 
     def stop(self):
         self.int_sleep.interrupt()
