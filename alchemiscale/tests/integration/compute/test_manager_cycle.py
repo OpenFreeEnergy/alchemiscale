@@ -15,6 +15,7 @@ from alchemiscale.compute.backend import (
     PermanentBackendError,
     TransientBackendError,
 )
+from alchemiscale.compute.manager import MAX_EVENTS, _Cycle
 from alchemiscale.compute.testing import FakeComputeBackend
 from alchemiscale.storage.models import ComputeManagerInstruction, JobRecordKind
 
@@ -1112,3 +1113,24 @@ def test_events_recorded(n4js_fresh, backend):
     assert history[1] == ("DEGRADED", f"Probing with job '{probe}'")
     assert history[2][0] == "DEGRADED"
     assert "failed since the last healthy job" in history[2][1]
+
+
+def test_events_capped(n4js_fresh, backend, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    manager = make_manager(n4js_fresh, backend)
+    run = _Cycle.run
+
+    def run_with_events(cycle):
+        run(cycle)
+        for i in range(MAX_EVENTS + 1):
+            cycle.event(f"Event {i}")
+
+    monkeypatch.setattr(_Cycle, "run", run_with_events)
+    manager.cycle()
+
+    # the state update isn't rejected; the extra event is only logged
+    details = [
+        e.detail for e in n4js_fresh.get_compute_manager_errors(manager.settings.name)
+    ]
+    assert details == [f"Event {i}" for i in reversed(range(MAX_EVENTS))]
+    assert f"Event {MAX_EVENTS} (not recorded" in caplog.text

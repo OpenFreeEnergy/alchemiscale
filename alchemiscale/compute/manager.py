@@ -48,6 +48,12 @@ MIN_SERVER_VERSION = Version("0.9.0")
 # reported by a build without version information, such as a source checkout
 # without its git history
 UNKNOWN_VERSION = Version("0.0.0")
+#: The most events a state update can carry; the server rejects more.
+MAX_EVENTS = next(
+    m.max_length
+    for m in ComputeManagerStateUpdate.model_fields["events"].metadata
+    if hasattr(m, "max_length")
+)
 
 
 class IncompatibleServerError(RuntimeError):
@@ -458,9 +464,13 @@ class _Cycle:
 
     def event(self, message: str, level: int = logging.INFO):
         """Log an event in the manager's pause and recovery, and record it in
-        the error history with this cycle's transition."""
+        the error history with this cycle's transition, up to ``MAX_EVENTS``
+        of them; any more are only logged."""
+        if len(self.update.events) < MAX_EVENTS:
+            self.update.events.append(message)
+        else:
+            message += " (not recorded: too many events this cycle)"
         self.logger.log(level, message)
-        self.update.events.append(message)
 
     def accept(self, submitted: list[ComputeManagerJobRecord]):
         self.update.records += submitted
