@@ -97,16 +97,26 @@ def test_sizing_divides_by_claim_limit():
     assert mgr._compute_jobs_to_create(num_tasks=20, num_active_services=0) == 4
 
 
-def test_sizing_floors_to_one_when_divide_collapses():
-    """If integer-divide by claim_limit gives 0, still create one service.
-
-    Example: a single task with ``claim_limit=2`` would arithmetically yield
-    ``1 // 2 == 0``, but the cycle has already decided we should be scaling
-    up, so create one anyway. The next cycle catches up if needed.
-    """
+def test_sizing_rounds_up_by_claim_limit():
+    """Tasks left over after dividing by claim_limit get a service of their own."""
     mgr = _make_manager(max_compute_services=10, max_submit_per_cycle=10, claim_limit=5)
-    # 2 tasks, claim_limit 5 -> 2 // 5 == 0 -> floor to 1
+    # 2 tasks, claim_limit 5 -> 1 service
     assert mgr._compute_jobs_to_create(num_tasks=2, num_active_services=0) == 1
+    # 6 tasks, claim_limit 5 -> 2 services
+    assert mgr._compute_jobs_to_create(num_tasks=6, num_active_services=0) == 2
+
+
+def test_sizing_service_limits_not_divided_by_claim_limit():
+    """``max_submit_per_cycle`` and remaining capacity count services, not
+    tasks, so they apply as they are whatever the claim_limit."""
+    mgr = _make_manager(
+        max_compute_services=100, max_submit_per_cycle=10, claim_limit=4
+    )
+    assert mgr._compute_jobs_to_create(num_tasks=100, num_active_services=0) == 10
+    mgr = _make_manager(
+        max_compute_services=10, max_submit_per_cycle=100, claim_limit=4
+    )
+    assert mgr._compute_jobs_to_create(num_tasks=100, num_active_services=4) == 6
 
 
 def test_sizing_combines_all_caps():
@@ -116,7 +126,7 @@ def test_sizing_combines_all_caps():
         max_submit_per_cycle=4,
         claim_limit=1,
     )
-    # min(20 tasks, 4 rate, 8 capacity) = 4 -> divided by 1 = 4
+    # min(20 tasks / 1, 4 rate, 8 capacity) = 4
     assert mgr._compute_jobs_to_create(num_tasks=20, num_active_services=2) == 4
 
 

@@ -43,8 +43,9 @@ class LocalTestingComputeManager(ComputeManager):
 
         # Honor ``target`` rather than always creating a single service.
         # ``_compute_jobs_to_create`` computes
-        #     min(num_tasks, max_submit_per_cycle, remaining_capacity) // claim_limit
-        # with a floor of 1 when scale-up is warranted. With the default
+        #     min(ceil(num_tasks / claim_limit), max_submit_per_cycle,
+        #         remaining_capacity)
+        # With the default
         # ``max_submit_per_cycle=1`` (and max_compute_services=2,
         # claim_limit=2), a 3-task fixture starting from zero services
         # yields target=1 on cycle 1 (one service claims 2 of 3 tasks)
