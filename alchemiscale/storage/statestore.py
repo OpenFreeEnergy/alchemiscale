@@ -58,6 +58,7 @@ from .models import (
     Tracebacks,
 )
 
+from ..compute.backend import is_own_job_name
 from ..models import Scope, ScopedKey
 from .cypher import cypher_or
 
@@ -1560,10 +1561,15 @@ class Neo4jStore(AlchemiscaleStateStore):
 
             # record that the job running the service registered, since a
             # short-lived service may come and go between its manager's
-            # cycles; the manager's registration is locked, so that it isn't
+            # cycles; only for a service named for one of the manager's jobs,
+            # the only ones the manager looks for, and not, say, one started
+            # by hand; the manager's registration is locked, so that it isn't
             # replaced or removed while the record is written
             if (
                 manager_name
+                and is_own_job_name(
+                    manager_name, compute_service_registration.identifier.name
+                )
                 and self._lock_registration(manager_name, tx=tx) is not None
             ):
                 tx.run(

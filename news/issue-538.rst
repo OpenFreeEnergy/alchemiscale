@@ -6,10 +6,12 @@
 
 **Changed:**
 
-* ``ComputeManager`` takes a ``ComputeBackend`` and runs the whole autoscaling cycle. Every cycle, whatever the instruction, it lists jobs, handles each terminal job once, checks that running jobs have registered, and submits if there is work and capacity. Facts about jobs are kept on the shared registration, so instances under one name behave like one manager.
+* ``ComputeManager`` takes a ``ComputeBackend`` and runs the whole autoscaling cycle. Every cycle, whatever the instruction, it lists jobs, handles each terminal job once, checks that running jobs have registered, and submits if there is work and capacity. Facts about jobs are kept on the shared registration, so instances under one name handle each job once and count each other's jobs; submission isn't coordinated, so instances submitting at once can exceed ``max_compute_services`` by up to ``max_submit_per_cycle`` for each instance beyond the first.
 * Capacity counts distinct names across pending and running jobs and registered compute services.
 * A job failure's recorded reason says whether it failed before or after its compute service registered. A failure the backend can't classify counts as ``WORKLOAD``.
-* A compute service registering is recorded on its compute manager's shared registration, so a short-lived service is still seen by the manager.
+* A job that disappears without a final state counts as neither a failure nor a sign of health; if it is listed again, as when the batch system's accounting lags, it is handled as if it had never disappeared.
+* With a ``finished_job_lookback``, a terminal job that ended before the shared registration was created, such as one SLURM still lists after the registration expired and was replaced, counts as neither a failure nor a sign of health.
+* A compute service registering under one of its compute manager's job names is recorded on the manager's shared registration, so a short-lived service is still seen by the manager.
 * A ``ComputeManager`` whose registration expires during a cycle registers again, and handles that cycle's jobs on the next; one whose registration was replaced by another instance uses the new registration's ID.
 
 **Removed:**
