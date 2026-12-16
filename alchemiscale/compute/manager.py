@@ -68,6 +68,13 @@ def _utcnow() -> datetime.datetime:
     return datetime.datetime.now(tz=datetime.UTC)
 
 
+# reasons of the HANDLED record of a job taken to have disappeared, which is
+# handled again if it is listed again; the second keeps the fact that its
+# compute service registered, since the HANDLED record replaces REGISTERED
+DISAPPEARED = "disappeared"
+DISAPPEARED_REGISTERED = "disappeared after its compute service registered"
+
+
 @dataclass
 class Reconciliation:
     """What one cycle learned by comparing the backend's jobs with the
@@ -486,7 +493,10 @@ class ComputeManager:
     jobs' compute services have registered, and, if there is work and
     capacity, submits new jobs. Facts about jobs are kept on the
     registration, which all instances of the manager share, so that several
-    instances under one name behave like one manager.
+    instances under one name handle each job once and count each other's
+    jobs. Submission isn't coordinated between them: instances that submit
+    from the same view of the jobs can exceed ``max_compute_services`` by up
+    to ``max_submit_per_cycle`` for each instance beyond the first.
 
     """
 
@@ -968,24 +978,45 @@ class ComputeManager:
         listed = {job.name for job in jobs}
 
         for job in jobs:
+            was_registered = job.name in seen_registered
             if job.name in handled:
-                if job.state.terminal or job.name in failed:
+                reason = handled[job.name].reason
+                disappeared = reason in (DISAPPEARED, DISAPPEARED_REGISTERED)
+                if (job.state.terminal and not disappeared) or job.name in failed:
                     # removing again is harmless, and finishes a removal that
                     # failed or a job cancelled for not registering
                     result.to_remove.append(job)
                     continue
-                # a live job missing from one listing, as when the batch
-                # system's accounting lags, was taken to have disappeared
-                self.logger.info(f"Job '{job.name}' is listed again; still active")
+                # a job missing from one listing, as when the batch system's
+                # accounting lags, was taken to have disappeared; it is
+                # handled as if it never had
+                self.logger.info(f"Job '{job.name}' is listed again")
                 result.forget.append((job.name, JobRecordKind.HANDLED))
+                if reason == DISAPPEARED_REGISTERED:
+                    was_registered = True
+                    if not job.state.terminal:
+                        result.record(job.name, JobRecordKind.REGISTERED, now)
 
             if job.state.terminal:
-                self._handle_terminal(
-                    job,
-                    job.name in seen_registered or job.name in registered,
-                    result,
-                    now,
-                )
+                if (
+                    self.backend.finished_job_lookback is not None
+                    and job.ended_at is not None
+                    and job.ended_at < state.registration.registered
+                ):
+                    # a backend with a lookback lists jobs handled under an
+                    # earlier registration, whose records went with it; a
+                    # backend without one would have removed them
+                    self.logger.debug(
+                        f"Job '{job.name}' ended before the registration was "
+                        "created; not counting it"
+                    )
+                    result.record(
+                        job.name, JobRecordKind.HANDLED, now, ended_at=job.ended_at
+                    )
+                else:
+                    self._handle_terminal(
+                        job, was_registered or job.name in registered, result, now
+                    )
                 result.to_remove.append(job)
                 continue
 
@@ -999,7 +1030,7 @@ class ComputeManager:
                 )
 
             if job.name in registered:
-                if job.name not in seen_registered:
+                if not was_registered:
                     result.record(job.name, JobRecordKind.REGISTERED, now)
                 if job.name in unregistered:
                     result.forget.append((job.name, JobRecordKind.UNREGISTERED))
@@ -1011,7 +1042,7 @@ class ComputeManager:
             if (
                 job.state == JobState.RUNNING
                 and job.started_at is not None
-                and job.name not in seen_registered
+                and not was_registered
             ):
                 self._check_registration(job, unregistered.get(job.name), result, now)
 
@@ -1022,7 +1053,31 @@ class ComputeManager:
                     f"Job '{name}' disappeared without a final state; its outcome "
                     "is unknown, and it counts as neither a failure nor healthy"
                 )
-                result.record(name, JobRecordKind.HANDLED, now, ended_at=now)
+                result.record(
+                    name,
+                    JobRecordKind.HANDLED,
+                    now,
+                    ended_at=now,
+                    reason=(
+                        DISAPPEARED_REGISTERED
+                        if name in seen_registered or name in registered
+                        else DISAPPEARED
+                    ),
+                )
+
+        # the server records any compute service of the manager's registering,
+        # including those of jobs the manager doesn't track, such as a service
+        # started by hand, or a job gone before it was listed; such a record is
+        # forgotten once it is older than the registration grace period, by
+        # when a job the manager submitted has an ACTIVE record
+        grace = datetime.timedelta(seconds=self.settings.registration_grace_period)
+        for name, record in seen_registered.items():
+            if (
+                name not in listed
+                and name not in recorded_active
+                and record.at < now - grace
+            ):
+                result.forget.append((name, JobRecordKind.REGISTERED))
 
         # a handled job's record is needed while the backend may still list
         # it: until it's gone, without a lookback, or for the lookback after

@@ -15,6 +15,7 @@ from gufe import AlchemicalNetwork
 from gufe.tokenization import TOKENIZABLE_REGISTRY
 from gufe.protocols.protocoldag import execute_DAG
 
+from alchemiscale.compute.backend import make_job_name
 from alchemiscale.storage.statestore import (
     Neo4jStore,
     ComputeManagerNotFoundError,
@@ -3709,12 +3710,13 @@ class TestNeo4jStore(TestStateStore):
             compute_manager_id: str,
             creation_time=None,
             failure_deltas=[],
+            name="compute_service",
         ) -> ComputeServiceID:
             creation_time = creation_time or datetime.datetime.now(tz=datetime.UTC)
             failure_times = list(map(lambda td: creation_time + td, failure_deltas))
 
             registration = ComputeServiceRegistration(
-                identifier=ComputeServiceID.new_from_name("compute_service"),
+                identifier=ComputeServiceID.new_from_name(name),
                 registered=creation_time,
                 heartbeat=creation_time,
                 failure_times=failure_times,
@@ -4704,6 +4706,50 @@ class TestNeo4jStore(TestStateStore):
                 "MATCH (r:ComputeManagerJobRecord) RETURN r"
             ).records
 
+        def test_register_service_records_registered(self, n4js: Neo4jStore):
+            cmr = self.compute_manager_registration_from_name("testmanager")
+            compute_manager_id = n4js.register_computemanager(cmr)
+            job_name = make_job_name("testmanager")
+
+            def registered():
+                state = n4js.get_compute_manager_state(compute_manager_id)
+                return set(state.records_of(JobRecordKind.REGISTERED))
+
+            # a service named for one of the manager's jobs is recorded
+            self.create_compute_service(n4js, compute_manager_id, name=job_name)
+            assert registered() == {job_name}
+
+            # others, such as a service started by hand, or one of a manager
+            # whose name extends this one's, are not
+            for name in [
+                "compute_service",
+                "testmanager",
+                make_job_name("testmanager.other"),
+            ]:
+                self.create_compute_service(n4js, compute_manager_id, name=name)
+            assert registered() == {job_name}
+
+            # nor is a service of a job that is already handled
+            handled = make_job_name("testmanager")
+            n4js.update_compute_manager_status(
+                compute_manager_id,
+                ComputeManagerStatus.OK,
+                saturation=0,
+                state_update=ComputeManagerStateUpdate(
+                    records=[
+                        self.record(
+                            handled,
+                            JobRecordKind.HANDLED,
+                            ended_at=datetime.datetime.now(tz=datetime.UTC),
+                        )
+                    ]
+                ),
+            )
+            self.create_compute_service(n4js, compute_manager_id, name=handled)
+            assert registered() == {job_name}
+            state = n4js.get_compute_manager_state(compute_manager_id)
+            assert set(state.records_of(JobRecordKind.HANDLED)) == {handled}
+
         def test_state_merge_forget_and_record(self, n4js: Neo4jStore):
             cmr = self.compute_manager_registration_from_name("testmanager")
             compute_manager_id = n4js.register_computemanager(cmr)
@@ -4825,13 +4871,18 @@ class TestNeo4jStore(TestStateStore):
 
         def test_concurrent_register_service(self, n4js: Neo4jStore):
             # a compute service registering while its manager's stale
-            # registration is replaced or expired registers without errors
+            # registration is replaced or expired registers without errors,
+            # and its record goes with the stale registration or is on the
+            # replacement
+            job_name = make_job_name("testmanager")
             for _ in range(5):
                 for replace in (True, False):
                     stale_id, expire_time = self.make_stale(n4js)
                     cmr = self.compute_manager_registration_from_name("testmanager")
                     results = run_concurrently(
-                        lambda: self.create_compute_service(n4js, stale_id),
+                        lambda: self.create_compute_service(
+                            n4js, stale_id, name=job_name
+                        ),
                         (
                             (
                                 lambda: n4js.register_computemanager(
@@ -4847,6 +4898,28 @@ class TestNeo4jStore(TestStateStore):
                         ),
                     )
                     assert not [r for r in results if isinstance(r, Exception)]
+
+                    records = n4js.execute_query("""
+                        MATCH (r:ComputeManagerJobRecord)
+                        OPTIONAL MATCH (cmr:ComputeManagerRegistration)
+                            -[:RECORDS]->(r)
+                        RETURN r.job_name AS job_name, r.kind AS kind,
+                            cmr.uuid AS uuid
+                        """).records
+                    if replace:
+                        assert [dict(r) for r in records] in (
+                            [],
+                            [
+                                {
+                                    "job_name": job_name,
+                                    "kind": JobRecordKind.REGISTERED.value,
+                                    "uuid": cmr.uuid,
+                                }
+                            ],
+                        )
+                    else:
+                        assert not records
+
                     n4js._delete_computemanager_registration("testmanager")
                     n4js.execute_query(
                         "MATCH (n:ComputeServiceRegistration) DETACH DELETE n"

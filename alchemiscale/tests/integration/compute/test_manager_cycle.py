@@ -14,6 +14,7 @@ from alchemiscale.compute.backend import (
     JobState,
     PermanentBackendError,
     TransientBackendError,
+    make_job_name,
 )
 from alchemiscale.compute.manager import MAX_EVENTS, _Cycle
 from alchemiscale.compute.testing import FakeComputeBackend
@@ -285,6 +286,113 @@ class TestMaintenance:
         state = get_state(manager)
         assert name not in state.records_of(JobRecordKind.HANDLED)
         assert name in state.records_of(JobRecordKind.ACTIVE)
+
+    def test_relisted_terminal_job_handled(self, n4js_fresh, manager, backend):
+        # a job taken to have disappeared that is listed again in a terminal
+        # state has its outcome handled as usual
+        manager.cycle()
+        name = backend.names()[0]
+        manager.client.num_tasks = 0
+
+        job = backend.jobs.pop(name)
+        manager.cycle()
+        assert name in get_state(manager).records_of(JobRecordKind.HANDLED)
+
+        backend.jobs[name] = job
+        backend.fail(name)
+        manager.cycle()
+        state = get_state(manager)
+        assert name in state.records_of(JobRecordKind.FAILURE)
+        assert name in state.records_of(JobRecordKind.HANDLED)
+        assert name not in backend.jobs
+
+    @pytest.mark.parametrize("relisted", [JobState.RUNNING, JobState.SUCCEEDED])
+    def test_relisted_job_keeps_registered(
+        self, n4js_fresh, manager, backend, relisted
+    ):
+        # the disappearance's HANDLED record replaced the job's REGISTERED
+        # record, and the server doesn't record its service again while it is
+        # handled; a relisted job keeps the fact that it registered
+        manager.cycle()
+        name = backend.names()[0]
+        backend.start(name, started_at=ago(hours=1))
+        register_service(n4js_fresh, name)
+        manager.client.num_tasks = 0
+        manager.cycle()
+        deregister_services(n4js_fresh, name)
+
+        job = backend.jobs.pop(name)
+        manager.cycle()
+        assert name not in get_state(manager).records_of(JobRecordKind.REGISTERED)
+
+        backend.jobs[name] = job
+        if relisted == JobState.SUCCEEDED:
+            backend.succeed(name)
+        manager.cycle()
+        manager.cycle()
+
+        state = get_state(manager)
+        assert not state.records_of(JobRecordKind.UNREGISTERED)
+        assert not state.records_of(JobRecordKind.FAILURE)
+        if relisted == JobState.RUNNING:
+            assert name in state.records_of(JobRecordKind.REGISTERED)
+            assert name in backend.jobs
+        else:
+            assert state.registration.last_healthy_at == job.ended_at
+
+    def test_ended_before_registration(self, n4js_fresh, caplog):
+        # a backend like SLURM keeps listing jobs that ended before the
+        # registration expired and was replaced; their outcomes belong to the
+        # old registration
+        caplog.set_level(logging.INFO)
+        backend = FakeComputeBackend(finished_job_lookback=timedelta(days=7))
+        manager = make_manager(n4js_fresh, backend)
+        manager.cycle()
+        failed, succeeded = backend.names()
+        backend.fail(failed)
+        backend.succeed(succeeded)
+
+        n4js_fresh.execute_query("""
+            MATCH (n:ComputeManagerRegistration)
+            OPTIONAL MATCH (n)-[:RECORDS]->(r)
+            DETACH DELETE n, r
+            """)
+        manager.client.num_tasks = 0
+        manager.cycle()
+        manager.cycle()
+
+        state = get_state(manager)
+        assert {failed, succeeded} <= set(state.records_of(JobRecordKind.HANDLED))
+        assert not state.records_of(JobRecordKind.FAILURE)
+        assert state.registration.last_healthy_at is None
+        assert f"Job '{failed}' failed" not in caplog.text
+        assert "never seen registered" not in caplog.text
+
+    def test_untracked_registered_forgotten(self, n4js_fresh, manager, backend):
+        # the server records a service under one of the manager's job names
+        # that no job of the manager's runs, such as one started by hand
+        manager.cycle()
+        tracked = backend.names()[0]
+        run_job(n4js_fresh, backend, tracked)
+        untracked = make_job_name("testmanager")
+        register_service(n4js_fresh, untracked)
+        manager.client.num_tasks = 0
+        manager.cycle()
+        registered = set(get_state(manager).records_of(JobRecordKind.REGISTERED))
+        assert registered == {tracked, untracked}
+
+        # once older than the registration grace period, the untracked
+        # service's record is forgotten
+        n4js_fresh.execute_query(
+            """
+            MATCH (r:ComputeManagerJobRecord {kind: "registered"})
+            SET r.at = datetime($at)
+            """,
+            at=ago(minutes=5).isoformat(),
+        )
+        manager.cycle()
+        registered = set(get_state(manager).records_of(JobRecordKind.REGISTERED))
+        assert registered == {tracked}
 
     def test_registered_between_cycles(self, n4js_fresh, manager, backend):
         # a service that registers and finishes between two cycles is still
