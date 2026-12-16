@@ -311,6 +311,7 @@ A manager pauses when:
 ``workload``
     more than ``max_failed_jobs`` jobs (5 by default) have failed with a ``WORKLOAD`` failure since the last sign of health.
     ``0`` pauses on the first failure, and ``None`` never pauses for job failures.
+    On probation after a probe passes, a single ``WORKLOAD`` failure of a job submitted since the pause is enough, whatever ``max_failed_jobs`` is.
     The count is derived from the failure records on the registration, so failures found by different instances add up, and none is counted twice.
 
 ``permanent``
