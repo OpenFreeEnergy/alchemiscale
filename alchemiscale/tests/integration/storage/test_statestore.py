@@ -58,6 +58,22 @@ from alchemiscale.tests.integration.storage.utils import (
 from ..conftest import DummyProtocolA, DummyProtocolB, DummyProtocolC, DummyStrategy
 
 
+def run_concurrently(*calls):
+    """Run each of ``calls`` in its own thread, starting together, and return
+    their results, or the exceptions they raised."""
+    barrier = threading.Barrier(len(calls))
+
+    def run(call):
+        barrier.wait(timeout=30)
+        try:
+            return call()
+        except Exception as e:
+            return e
+
+    with ThreadPoolExecutor(len(calls)) as pool:
+        return list(pool.map(run, calls))
+
+
 class TestStateStore: ...
 
 
@@ -772,6 +788,28 @@ class TestNeo4jStore(TestStateStore):
         assert n4js.compute_service_can_claim(
             compute_service_id, now - timedelta(minutes=1), 0
         )
+
+    def test_compute_services_can_claim_deregistered(self, n4js):
+        # a compute service deregistered while its failures are being counted
+        # counts as having none, rather than failing the count
+        for _ in range(100):
+            now = datetime.datetime.now(tz=datetime.UTC)
+            compute_service_id = ComputeServiceID.new_from_name("testservice")
+            n4js.register_computeservice(
+                ComputeServiceRegistration(
+                    identifier=compute_service_id,
+                    registered=now,
+                    heartbeat=now,
+                    failure_times=[],
+                )
+            )
+            can_claim, _ = run_concurrently(
+                lambda: n4js.compute_services_can_claim(
+                    [compute_service_id], now - timedelta(minutes=5), 0
+                ),
+                lambda: n4js.deregister_computeservice(compute_service_id),
+            )
+            assert can_claim in ([True], [])
 
     def test_create_task(self, n4js, network_tyk2, scope_test):
         # add alchemical network, then try generating task
@@ -4417,7 +4455,7 @@ class TestNeo4jStore(TestStateStore):
             compute_manager_id = n4js.register_computemanager(cmr)
             now = datetime.datetime.now(tz=datetime.UTC)
             writers = 6
-            results = self.run_concurrently(
+            results = run_concurrently(
                 *(
                     lambda i=i: n4js.update_compute_manager_status(
                         compute_manager_id,
@@ -4706,22 +4744,6 @@ class TestNeo4jStore(TestStateStore):
             state = update(last_healthy_at=datetime.datetime.now(tz=datetime.UTC))
             assert not state.records
 
-        @staticmethod
-        def run_concurrently(*calls):
-            """Run each of ``calls`` in its own thread, starting together, and
-            return their results, or the exceptions they raised."""
-            barrier = threading.Barrier(len(calls))
-
-            def run(call):
-                barrier.wait()
-                try:
-                    return call()
-                except Exception as e:
-                    return e
-
-            with ThreadPoolExecutor(len(calls)) as pool:
-                return list(pool.map(run, calls))
-
         def make_stale(self, n4js: Neo4jStore, name: str = "testmanager"):
             """Register a manager whose registration is two hours old, and
             return its ID with an expire time that makes it stale."""
@@ -4746,7 +4768,7 @@ class TestNeo4jStore(TestStateStore):
                     self.compute_manager_registration_from_name("testmanager")
                     for _ in range(instances)
                 ]
-                results = self.run_concurrently(
+                results = run_concurrently(
                     *(
                         lambda cmr=cmr: n4js.register_computemanager(
                             cmr, expire_time=expire_time
@@ -4765,7 +4787,7 @@ class TestNeo4jStore(TestStateStore):
             # removes the stale registration without errors
             for _ in range(3):
                 stale_id, expire_time = self.make_stale(n4js)
-                results = self.run_concurrently(
+                results = run_concurrently(
                     lambda: n4js.expire_computemanager_registrations(expire_time),
                     lambda: n4js.expire_computemanager_registrations(expire_time),
                 )
@@ -4774,7 +4796,7 @@ class TestNeo4jStore(TestStateStore):
 
                 stale_id, expire_time = self.make_stale(n4js)
                 cmr = self.compute_manager_registration_from_name("testmanager")
-                results = self.run_concurrently(
+                results = run_concurrently(
                     lambda: n4js.expire_computemanager_registrations(expire_time),
                     lambda: n4js.register_computemanager(cmr, expire_time=expire_time),
                 )
@@ -4788,7 +4810,7 @@ class TestNeo4jStore(TestStateStore):
             for _ in range(3):
                 stale_id, expire_time = self.make_stale(n4js)
                 cmr = self.compute_manager_registration_from_name("testmanager")
-                results = self.run_concurrently(
+                results = run_concurrently(
                     lambda: n4js.update_compute_manager_status(
                         stale_id,
                         ComputeManagerStatus.OK,
@@ -4808,7 +4830,7 @@ class TestNeo4jStore(TestStateStore):
                 for replace in (True, False):
                     stale_id, expire_time = self.make_stale(n4js)
                     cmr = self.compute_manager_registration_from_name("testmanager")
-                    results = self.run_concurrently(
+                    results = run_concurrently(
                         lambda: self.create_compute_service(n4js, stale_id),
                         (
                             (
