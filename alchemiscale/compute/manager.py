@@ -673,22 +673,23 @@ class ComputeManager:
     def _check_registration(
         self,
         job: Job,
-        unregistered: ComputeManagerJobRecord | None,
+        flagged: ComputeManagerJobRecord | None,
         result: Reconciliation,
         now: datetime.datetime,
     ):
         """Check that a running job's compute service has registered.
 
-        A job is flagged only after two checks find it unregistered, at least
+        A job fails only once two checks find it unregistered, at least
         ``registration_grace_period`` apart, counted from when it started
-        running. A flagged job is recorded as a WORKLOAD failure and removed.
+        running. The first flags it with an UNREGISTERED record, passed back
+        as ``flagged``; the second records a WORKLOAD failure and removes it.
 
         """
         grace = datetime.timedelta(seconds=self.settings.registration_grace_period)
         if now - job.started_at < grace:
             return
 
-        if unregistered is None:
+        if flagged is None:
             self.logger.info(
                 f"Job '{job.name}' is running, but its compute service hasn't "
                 "registered; checking again next cycle"
@@ -696,7 +697,7 @@ class ComputeManager:
             result.record(job.name, JobRecordKind.UNREGISTERED, now)
             return
 
-        if now - unregistered.at < grace:
+        if now - flagged.at < grace:
             return
 
         reason = (
