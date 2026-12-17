@@ -1,11 +1,13 @@
-"""ComputeManager's reconcile cycle, run on a fake backend against a real
-state store."""
+"""ComputeManager's reconcile cycle, run on a fake backend against the compute
+API in front of a real state store."""
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 from datetime import timedelta
 import logging
 import threading
 
+from gufe import AlchemicalNetwork
 import pytest
 
 from alchemiscale.compute.backend import (
@@ -15,15 +17,131 @@ from alchemiscale.compute.backend import (
     TransientBackendError,
     make_job_name,
 )
+from alchemiscale.compute.client import AlchemiscaleComputeClient
+from alchemiscale.compute.manager import ComputeManager
+from alchemiscale.compute.settings import ComputeManagerSettings, ComputeServiceSettings
 from alchemiscale.compute.testing import FakeComputeBackend
-from alchemiscale.storage.models import ComputeManagerInstruction, JobRecordKind
-
-from .manager_utils import (
-    deregister_services,
-    get_state,
-    make_manager,
-    register_service,
+from alchemiscale.storage.models import (
+    ComputeManagerID,
+    ComputeManagerState,
+    ComputeServiceID,
+    JobRecordKind,
 )
+from alchemiscale.storage.statestore import Neo4jStore
+
+from alchemiscale.tests.integration.compute.utils import get_compute_settings_override
+
+
+class Server:
+    """The compute API in front of the test state store, holding Tasks for
+    the managers to find.
+
+    Managers and their jobs' compute services talk to it through the API;
+    tests set up and inspect what is stored behind it through ``n4js``.
+
+    """
+
+    def __init__(
+        self,
+        n4js: Neo4jStore,
+        compute_client: AlchemiscaleComputeClient,
+        taskhub,
+        tasks,
+    ):
+        self.n4js = n4js
+        self.compute_client = compute_client
+        self.taskhub = taskhub
+        self.tasks = tasks
+        self.services: dict[str, list[ComputeServiceID]] = {}
+
+    def set_tasks(self, count: int):
+        """Leave ``count`` Tasks for the managers to find."""
+        self.n4js.cancel_tasks(self.tasks, self.taskhub)
+        self.n4js.action_tasks(self.tasks[:count], self.taskhub)
+
+    def register_service(self, job_name: str) -> ComputeServiceID:
+        """Register a compute service for ``job_name``, as the job would."""
+        compute_service_id = self.compute_client.register(
+            ComputeServiceID.new_from_name(job_name),
+            ComputeManagerID.new_from_name(job_name.rsplit(".", 1)[0]),
+        )
+        self.services.setdefault(job_name, []).append(compute_service_id)
+        return compute_service_id
+
+    def deregister_services(self, job_name: str):
+        """Deregister the compute services of ``job_name``."""
+        for compute_service_id in self.services.pop(job_name, []):
+            self.compute_client.deregister(compute_service_id)
+
+    def fail_service(self, job_name: str):
+        """Register a compute service for ``job_name`` that has failed too
+        often to claim Tasks, for which the server tells its manager to skip
+        until it deregisters."""
+        compute_service_id = self.register_service(job_name)
+        max_failures = (
+            get_compute_settings_override().ALCHEMISCALE_COMPUTE_API_MAX_FAILURES
+        )
+        # as the server does for each failed result the service returns
+        for _ in range(max_failures + 1):
+            self.n4js.log_failure_compute_service(
+                compute_service_id, datetime.datetime.now(tz=datetime.UTC)
+            )
+
+
+@pytest.fixture
+def server(
+    n4js_fresh,
+    uvicorn_server,
+    compute_client,
+    single_scoped_credentialed_compute,
+    scope_test,
+    transformation,
+):
+    n4js_fresh.create_credentialed_entity(single_scoped_credentialed_compute)
+    _, taskhub, _ = n4js_fresh.assemble_network(
+        AlchemicalNetwork(edges=[transformation]), scope_test
+    )
+    tasks = n4js_fresh.create_tasks(
+        [n4js_fresh.get_scoped_key(transformation, scope_test)] * 10
+    )
+    server = Server(n4js_fresh, compute_client, taskhub, tasks)
+    server.set_tasks(10)
+    return server
+
+
+def make_manager(
+    server: Server,
+    backend: FakeComputeBackend,
+    name: str = "testmanager",
+    **settings,
+) -> ComputeManager:
+    """A ComputeManager running on ``backend`` against ``server``, registered."""
+    settings = {
+        "name": name,
+        "logfile": None,
+        "max_compute_services": 4,
+        "max_submit_per_cycle": 2,
+        "sleep_interval": 1,
+        "loglevel": "INFO",
+    } | settings
+    client = server.compute_client
+    service_settings = ComputeServiceSettings(
+        api_url=client.api_url,
+        identifier=client.identifier,
+        key=client.key,
+        name="unused",
+        shared_basedir="./shared",
+        scratch_basedir="./scratch",
+    )
+    manager = ComputeManager(
+        ComputeManagerSettings(**settings), service_settings, backend
+    )
+    manager._register()
+    return manager
+
+
+def get_state(manager: ComputeManager) -> ComputeManagerState:
+    return manager.client.get_status(manager.settings.name)["state"]
 
 
 class BarrierBackend(FakeComputeBackend):
@@ -40,22 +158,20 @@ class BarrierBackend(FakeComputeBackend):
         return jobs
 
 
-def run_concurrently(functions):
-    errors = []
+def run_concurrently(*calls):
+    """Run each of ``calls`` in its own thread, starting together, and return
+    their results, or the exceptions they raised."""
+    barrier = threading.Barrier(len(calls))
 
-    def run(f):
+    def run(call):
+        barrier.wait(timeout=30)
         try:
-            f()
+            return call()
         except Exception as e:
-            errors.append(e)
+            return e
 
-    threads = [threading.Thread(target=run, args=(f,)) for f in functions]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    if errors:
-        raise errors[0]
+    with ThreadPoolExecutor(len(calls)) as pool:
+        return list(pool.map(run, calls))
 
 
 def ago(**kwargs):
@@ -68,18 +184,18 @@ def backend():
 
 
 @pytest.fixture
-def manager(n4js_fresh, backend):
-    return make_manager(n4js_fresh, backend)
+def manager(server, backend):
+    return make_manager(server, backend)
 
 
-def run_job(n4js, backend, name):
+def run_job(server, backend, name):
     """Start a job and register its compute service."""
     backend.start(name)
-    register_service(n4js, name)
+    server.register_service(name)
 
 
-def finish_job(n4js, backend, name, failed=False):
-    deregister_services(n4js, name)
+def finish_job(server, backend, name, failed=False):
+    server.deregister_services(name)
     if failed:
         backend.fail(name)
     else:
@@ -87,7 +203,7 @@ def finish_job(n4js, backend, name, failed=False):
 
 
 class TestSubmission:
-    def test_submits_up_to_capacity(self, n4js_fresh, manager, backend):
+    def test_submits_up_to_capacity(self, server, manager, backend):
         manager.cycle()
         assert len(backend.names(JobState.PENDING)) == 2
 
@@ -96,26 +212,27 @@ class TestSubmission:
         assert len(backend.jobs) == 2
 
         for name in backend.names():
-            run_job(n4js_fresh, backend, name)
+            run_job(server, backend, name)
         manager.cycle()
         assert len(backend.jobs) == 4
 
         # at capacity: a running job and its registered service count once
         for name in backend.names(JobState.PENDING):
-            run_job(n4js_fresh, backend, name)
+            run_job(server, backend, name)
         manager.cycle()
         assert len(backend.jobs) == 4
         assert get_state(manager).registration.saturation == 1
 
-    def test_no_submission_without_work(self, manager, backend):
-        manager.client.num_tasks = 0
+    def test_no_submission_without_work(self, server, manager, backend, caplog):
+        server.set_tasks(0)
         manager.cycle()
         assert not backend.jobs
 
-        manager.client.num_tasks = 10
-        manager.client.instruction = ComputeManagerInstruction.SKIP
+        server.set_tasks(10)
+        server.fail_service(make_job_name("testmanager"))
         manager.cycle()
         assert not backend.jobs
+        assert "Received skip instruction" in caplog.text
 
     def test_job_names(self, manager, backend):
         manager.cycle()
@@ -142,23 +259,23 @@ class TestMaintenance:
     """Maintenance runs every cycle, whatever the instruction."""
 
     @pytest.mark.parametrize("condition", ["no tasks", "skip", "no capacity"])
-    def test_runs_every_cycle(self, n4js_fresh, manager, backend, condition):
+    def test_runs_every_cycle(self, server, manager, backend, condition):
         manager.cycle()
         names = backend.names()
         for name in names:
-            run_job(n4js_fresh, backend, name)
+            run_job(server, backend, name)
         manager.cycle()
 
         match condition:
             case "no tasks":
-                manager.client.num_tasks = 0
+                server.set_tasks(0)
             case "skip":
-                manager.client.instruction = ComputeManagerInstruction.SKIP
+                server.fail_service(make_job_name("testmanager"))
             case "no capacity":
                 manager.settings.max_compute_services = 1
 
-        finish_job(n4js_fresh, backend, names[0])
-        finish_job(n4js_fresh, backend, names[1], failed=True)
+        finish_job(server, backend, names[0])
+        finish_job(server, backend, names[1], failed=True)
         manager.cycle()
 
         state = get_state(manager)
@@ -168,28 +285,26 @@ class TestMaintenance:
         # finished jobs were removed
         assert set(names) <= set(backend.removed)
 
-    def test_terminal_job_handled_once(self, n4js_fresh, n4js, caplog):
+    def test_terminal_job_handled_once(self, server, caplog):
         # a backend like SLURM keeps reporting finished jobs
         caplog.set_level(logging.INFO)
         backend = FakeComputeBackend(finished_job_lookback=timedelta(days=7))
-        manager = make_manager(n4js_fresh, backend, max_submit_per_cycle=1)
-        manager.client.num_tasks = 0
+        manager = make_manager(server, backend, max_submit_per_cycle=1)
 
-        manager.client.num_tasks = 10
         manager.cycle()
-        manager.client.num_tasks = 0
+        server.set_tasks(0)
         (ok,) = backend.names()
-        run_job(n4js_fresh, backend, ok)
+        run_job(server, backend, ok)
         manager.cycle()
-        finish_job(n4js_fresh, backend, ok)
+        finish_job(server, backend, ok)
 
-        manager.client.num_tasks = 10
+        server.set_tasks(10)
         manager.cycle()
-        manager.client.num_tasks = 0
+        server.set_tasks(0)
         (failed,) = set(backend.names()) - {ok}
-        run_job(n4js_fresh, backend, failed)
+        run_job(server, backend, failed)
         manager.cycle()
-        finish_job(n4js_fresh, backend, failed, failed=True)
+        finish_job(server, backend, failed, failed=True)
 
         for _ in range(4):
             manager.cycle()
@@ -204,21 +319,21 @@ class TestMaintenance:
         healthy_at = state.registration.last_healthy_at
         assert healthy_at == backend.jobs[ok].ended_at
 
-    def test_handled_records_pruned(self, n4js_fresh):
+    def test_handled_records_pruned(self, server):
         backend = FakeComputeBackend(finished_job_lookback=timedelta(hours=1))
-        manager = make_manager(n4js_fresh, backend, max_submit_per_cycle=1)
+        manager = make_manager(server, backend, max_submit_per_cycle=1)
         manager.cycle()
         (name,) = backend.names()
-        run_job(n4js_fresh, backend, name)
+        run_job(server, backend, name)
         manager.cycle()
-        finish_job(n4js_fresh, backend, name)
-        manager.client.num_tasks = 0
+        finish_job(server, backend, name)
+        server.set_tasks(0)
         manager.cycle()
         assert name in get_state(manager).records_of(JobRecordKind.HANDLED)
 
         # once the job ended longer ago than the lookback, the backend no
         # longer reports it, and its record is dropped
-        n4js_fresh.execute_query(
+        server.n4js.execute_query(
             """
             MATCH (r:ComputeManagerJobRecord {kind: "handled"})
             SET r.ended_at = datetime($ended_at)
@@ -229,13 +344,13 @@ class TestMaintenance:
         manager.cycle()
         assert not get_state(manager).records_of(JobRecordKind.HANDLED)
 
-    def test_removed_job_record_dropped(self, n4js_fresh, manager, backend):
+    def test_removed_job_record_dropped(self, server, manager, backend):
         manager.cycle()
         name = backend.names()[0]
-        run_job(n4js_fresh, backend, name)
+        run_job(server, backend, name)
         manager.cycle()
-        finish_job(n4js_fresh, backend, name)
-        manager.client.num_tasks = 0
+        finish_job(server, backend, name)
+        server.set_tasks(0)
         manager.cycle()
         assert name not in backend.jobs
         assert name in get_state(manager).records_of(JobRecordKind.HANDLED)
@@ -243,15 +358,15 @@ class TestMaintenance:
         manager.cycle()
         assert name not in get_state(manager).records_of(JobRecordKind.HANDLED)
 
-    def test_vanished_job(self, n4js_fresh, manager, backend, caplog):
+    def test_vanished_job(self, server, manager, backend, caplog):
         manager.cycle()
         name = backend.names()[0]
-        run_job(n4js_fresh, backend, name)
-        manager.client.num_tasks = 0
+        run_job(server, backend, name)
+        server.set_tasks(0)
         manager.cycle()
         before = get_state(manager)
 
-        deregister_services(n4js_fresh, name)
+        server.deregister_services(name)
         backend.vanish(name)
         manager.cycle()
         manager.cycle()
@@ -261,14 +376,14 @@ class TestMaintenance:
         assert not after.records_of(JobRecordKind.FAILURE)
         assert after.registration.last_healthy_at == before.registration.last_healthy_at
 
-    def test_relisted_job_kept(self, n4js_fresh, manager, backend, caplog):
+    def test_relisted_job_kept(self, server, manager, backend, caplog):
         # a live job missing from one listing, as when SLURM's accounting
         # lags, is taken to have disappeared, but isn't cancelled when it
         # comes back
         manager.cycle()
         name = backend.names()[0]
-        run_job(n4js_fresh, backend, name)
-        manager.client.num_tasks = 0
+        run_job(server, backend, name)
+        server.set_tasks(0)
         manager.cycle()
 
         job = backend.jobs.pop(name)
@@ -285,12 +400,12 @@ class TestMaintenance:
         assert name not in state.records_of(JobRecordKind.HANDLED)
         assert name in state.records_of(JobRecordKind.ACTIVE)
 
-    def test_relisted_terminal_job_handled(self, n4js_fresh, manager, backend):
+    def test_relisted_terminal_job_handled(self, server, manager, backend):
         # a job taken to have disappeared that is listed again in a terminal
         # state has its outcome handled as usual
         manager.cycle()
         name = backend.names()[0]
-        manager.client.num_tasks = 0
+        server.set_tasks(0)
 
         job = backend.jobs.pop(name)
         manager.cycle()
@@ -305,19 +420,17 @@ class TestMaintenance:
         assert name not in backend.jobs
 
     @pytest.mark.parametrize("relisted", [JobState.RUNNING, JobState.SUCCEEDED])
-    def test_relisted_job_keeps_registered(
-        self, n4js_fresh, manager, backend, relisted
-    ):
+    def test_relisted_job_keeps_registered(self, server, manager, backend, relisted):
         # the disappearance's HANDLED record replaced the job's REGISTERED
         # record, and the server doesn't record its service again while it is
         # handled; a relisted job keeps the fact that it registered
         manager.cycle()
         name = backend.names()[0]
         backend.start(name, started_at=ago(hours=1))
-        register_service(n4js_fresh, name)
-        manager.client.num_tasks = 0
+        server.register_service(name)
+        server.set_tasks(0)
         manager.cycle()
-        deregister_services(n4js_fresh, name)
+        server.deregister_services(name)
 
         job = backend.jobs.pop(name)
         manager.cycle()
@@ -338,24 +451,24 @@ class TestMaintenance:
         else:
             assert state.registration.last_healthy_at == job.ended_at
 
-    def test_ended_before_registration(self, n4js_fresh, caplog):
+    def test_ended_before_registration(self, server, caplog):
         # a backend like SLURM keeps listing jobs that ended before the
         # registration expired and was replaced; their outcomes belong to the
         # old registration
         caplog.set_level(logging.INFO)
         backend = FakeComputeBackend(finished_job_lookback=timedelta(days=7))
-        manager = make_manager(n4js_fresh, backend)
+        manager = make_manager(server, backend)
         manager.cycle()
         failed, succeeded = backend.names()
         backend.fail(failed)
         backend.succeed(succeeded)
 
-        n4js_fresh.execute_query("""
+        server.n4js.execute_query("""
             MATCH (n:ComputeManagerRegistration)
             OPTIONAL MATCH (n)-[:RECORDS]->(r)
             DETACH DELETE n, r
             """)
-        manager.client.num_tasks = 0
+        server.set_tasks(0)
         manager.cycle()
         manager.cycle()
 
@@ -366,22 +479,22 @@ class TestMaintenance:
         assert f"Job '{failed}' failed" not in caplog.text
         assert "never seen registered" not in caplog.text
 
-    def test_untracked_registered_forgotten(self, n4js_fresh, manager, backend):
+    def test_untracked_registered_forgotten(self, server, manager, backend):
         # the server records a service under one of the manager's job names
         # that no job of the manager's runs, such as one started by hand
         manager.cycle()
         tracked = backend.names()[0]
-        run_job(n4js_fresh, backend, tracked)
+        run_job(server, backend, tracked)
         untracked = make_job_name("testmanager")
-        register_service(n4js_fresh, untracked)
-        manager.client.num_tasks = 0
+        server.register_service(untracked)
+        server.set_tasks(0)
         manager.cycle()
         registered = set(get_state(manager).records_of(JobRecordKind.REGISTERED))
         assert registered == {tracked, untracked}
 
         # once older than the registration grace period, the untracked
         # service's record is forgotten
-        n4js_fresh.execute_query(
+        server.n4js.execute_query(
             """
             MATCH (r:ComputeManagerJobRecord {kind: "registered"})
             SET r.at = datetime($at)
@@ -392,18 +505,18 @@ class TestMaintenance:
         registered = set(get_state(manager).records_of(JobRecordKind.REGISTERED))
         assert registered == {tracked}
 
-    def test_registered_between_cycles(self, n4js_fresh, manager, backend):
+    def test_registered_between_cycles(self, server, manager, backend):
         # a service that registers and finishes between two cycles is still
         # a sign of health
         manager.cycle()
         name = backend.names()[0]
-        run_job(n4js_fresh, backend, name)
-        finish_job(n4js_fresh, backend, name)
+        run_job(server, backend, name)
+        finish_job(server, backend, name)
         ended_at = backend.jobs[name].ended_at
         manager.cycle()
         assert get_state(manager).registration.last_healthy_at == ended_at
 
-    def test_infrastructure_failure(self, n4js_fresh, manager, backend):
+    def test_infrastructure_failure(self, server, manager, backend):
         manager.cycle()
         name = backend.names()[0]
         backend.fail(name, FailureKind.INFRASTRUCTURE, "preempted")
@@ -412,17 +525,17 @@ class TestMaintenance:
         assert record.failure_kind == "INFRASTRUCTURE"
         assert record.reason == "before its compute service registered: preempted"
 
-    def test_failure_after_registering(self, n4js_fresh, manager, backend):
+    def test_failure_after_registering(self, server, manager, backend):
         manager.cycle()
         name = backend.names()[0]
-        run_job(n4js_fresh, backend, name)
+        run_job(server, backend, name)
         manager.cycle()
         backend.fail(name, reason="exit code 1")
         manager.cycle()
         (record,) = get_state(manager).records_of(JobRecordKind.FAILURE).values()
         assert record.reason == "after its compute service registered: exit code 1"
 
-    def test_succeeded_without_registering(self, n4js_fresh, manager, backend, caplog):
+    def test_succeeded_without_registering(self, server, manager, backend, caplog):
         manager.cycle()
         name = backend.names()[0]
         backend.succeed(name)
@@ -430,7 +543,7 @@ class TestMaintenance:
         assert get_state(manager).registration.last_healthy_at is None
         assert "never seen registered" in caplog.text
 
-    def test_remove_retried(self, n4js_fresh, manager, backend):
+    def test_remove_retried(self, server, manager, backend):
         manager.cycle()
         name = backend.names()[0]
         backend.fail(name)
@@ -444,14 +557,15 @@ class TestMaintenance:
         assert len(get_state(manager).records_of(JobRecordKind.FAILURE)) == 1
 
     def test_list_jobs_fails(self, manager, backend, caplog):
+        before = get_state(manager).registration.last_status_update
         backend.list_error = TransientBackendError("slurmctld restarting")
         assert manager.cycle()
         assert not backend.jobs
         assert "skipping maintenance" in caplog.text
         # status is still posted, which keeps the registration alive
-        assert manager.client.posted
+        assert get_state(manager).registration.last_status_update > before
 
-    def test_registration_lost_before_posting(self, n4js_fresh, manager, backend):
+    def test_registration_lost_before_posting(self, server, manager, backend):
         manager.cycle()
         name = backend.names()[0]
         backend.fail(name)
@@ -460,7 +574,7 @@ class TestMaintenance:
         list_jobs = backend.list_jobs
 
         def expire():
-            n4js_fresh.execute_query(
+            server.n4js.execute_query(
                 "MATCH (n:ComputeManagerRegistration) DETACH DELETE n"
             )
             return list_jobs()
@@ -477,10 +591,12 @@ class TestMaintenance:
         assert name not in backend.jobs
         assert name in get_state(manager).records_of(JobRecordKind.FAILURE)
 
-    def test_adopts_replaced_registration(self, n4js_fresh, manager, backend):
+    def test_adopts_replaced_registration(self, server, manager, backend):
         # another instance replaced the expired registration
-        n4js_fresh.execute_query("MATCH (n:ComputeManagerRegistration) DETACH DELETE n")
-        other = make_manager(n4js_fresh, FakeComputeBackend())
+        server.n4js.execute_query(
+            "MATCH (n:ComputeManagerRegistration) DETACH DELETE n"
+        )
+        other = make_manager(server, FakeComputeBackend())
         manager.cycle()
         assert manager.compute_manager_id == other.compute_manager_id
         assert backend.compute_manager_id == other.compute_manager_id
@@ -502,7 +618,7 @@ class TestRegistrationCheck:
         manager.cycle()
         assert not get_state(manager).records_of(JobRecordKind.UNREGISTERED)
 
-    def test_flagged_after_two_checks(self, n4js_fresh, manager, backend):
+    def test_flagged_after_two_checks(self, server, manager, backend):
         manager.settings.registration_grace_period = 60
         manager.cycle()
         name = backend.names()[0]
@@ -519,7 +635,7 @@ class TestRegistrationCheck:
         assert name in backend.jobs
 
         # once the checks span the grace period, the job is failed and removed
-        n4js_fresh.execute_query(
+        server.n4js.execute_query(
             """
             MATCH (r:ComputeManagerJobRecord {job_name: $name, kind: "unregistered"})
             SET r.at = datetime($at)
@@ -527,7 +643,7 @@ class TestRegistrationCheck:
             name=name,
             at=ago(minutes=2).isoformat(),
         )
-        manager.client.num_tasks = 0
+        server.set_tasks(0)
         manager.cycle()
         state = get_state(manager)
         assert name not in backend.jobs
@@ -536,28 +652,28 @@ class TestRegistrationCheck:
         assert "without its compute service registering" in record.reason
         assert name in state.records_of(JobRecordKind.HANDLED)
 
-    def test_registering_clears_check(self, n4js_fresh, manager, backend):
+    def test_registering_clears_check(self, server, manager, backend):
         manager.cycle()
         name = backend.names()[0]
         backend.start(name, started_at=ago(minutes=5))
         manager.cycle()
         assert name in get_state(manager).records_of(JobRecordKind.UNREGISTERED)
 
-        register_service(n4js_fresh, name)
+        server.register_service(name)
         manager.cycle()
         state = get_state(manager)
         assert name not in state.records_of(JobRecordKind.UNREGISTERED)
         assert name in state.records_of(JobRecordKind.REGISTERED)
 
-    def test_end_of_life_not_flagged(self, n4js_fresh, manager, backend):
+    def test_end_of_life_not_flagged(self, server, manager, backend):
         # a job whose service registered and has deregistered, but which the
         # batch system still reports running, is ending, not failing
         manager.cycle()
         name = backend.names()[0]
         backend.start(name, started_at=ago(hours=1))
-        register_service(n4js_fresh, name)
+        server.register_service(name)
         manager.cycle()
-        deregister_services(n4js_fresh, name)
+        server.deregister_services(name)
         for _ in range(3):
             manager.cycle()
         assert not get_state(manager).records_of(JobRecordKind.UNREGISTERED)
@@ -565,8 +681,8 @@ class TestRegistrationCheck:
 
 
 class TestConcurrentInstances:
-    def test_shared_capacity(self, n4js_fresh, backend):
-        managers = [make_manager(n4js_fresh, backend) for _ in range(2)]
+    def test_shared_capacity(self, server, backend):
+        managers = [make_manager(server, backend) for _ in range(2)]
         assert managers[0].compute_manager_id == managers[1].compute_manager_id
 
         max_services = managers[0].settings.max_compute_services
@@ -576,57 +692,55 @@ class TestConcurrentInstances:
             for manager in managers:
                 manager.cycle()
                 for name in backend.names(JobState.PENDING):
-                    run_job(n4js_fresh, backend, name)
+                    run_job(server, backend, name)
                 # never more than one cycle's submissions over the limit
                 assert len(backend.jobs) <= max_services + per_cycle
 
         assert len(backend.jobs) == max_services
 
-    def test_simultaneous_reads(self, n4js_fresh):
+    def test_simultaneous_reads(self, server):
         # both instances read the state and list jobs before either submits:
         # the overshoot is bounded by one cycle's submissions per extra
         # instance, and corrected as surplus services find no work
         backend = BarrierBackend(parties=2)
-        managers = [make_manager(n4js_fresh, backend) for _ in range(2)]
+        managers = [make_manager(server, backend) for _ in range(2)]
         for manager in managers:
             manager.settings.max_compute_services = 2
 
-        run_concurrently([manager.cycle for manager in managers])
+        assert run_concurrently(*(manager.cycle for manager in managers)) == [True] * 2
         assert len(backend.jobs) == 4
 
         # once they see each other's jobs, neither submits more
         backend.barrier = None
         for name in backend.names():
-            run_job(n4js_fresh, backend, name)
+            run_job(server, backend, name)
         for manager in managers:
             manager.cycle()
         assert len(backend.jobs) == 4
 
-    def test_terminal_job_handled_once_across_instances(
-        self, n4js_fresh, backend, caplog
-    ):
+    def test_terminal_job_handled_once_across_instances(self, server, backend, caplog):
         caplog.set_level(logging.INFO)
         backend.finished_job_lookback = timedelta(days=7)
-        managers = [make_manager(n4js_fresh, backend) for _ in range(2)]
+        managers = [make_manager(server, backend) for _ in range(2)]
         managers[0].cycle()
         name = backend.names()[0]
-        run_job(n4js_fresh, backend, name)
+        run_job(server, backend, name)
         managers[1].cycle()
-        finish_job(n4js_fresh, backend, name, failed=True)
+        finish_job(server, backend, name, failed=True)
 
+        server.set_tasks(0)
         for _ in range(3):
             for manager in managers:
-                manager.client.num_tasks = 0
                 manager.cycle()
 
         assert caplog.text.count(f"Job '{name}' failed") == 1
         assert len(get_state(managers[0]).records_of(JobRecordKind.FAILURE)) == 1
 
 
-def test_validate_failure_exits(n4js_fresh):
+def test_validate_failure_exits(server):
     backend = FakeComputeBackend(
         validate_error=PermanentBackendError("partition 'gpu' doesn't exist")
     )
-    manager = make_manager(n4js_fresh, backend)
+    manager = make_manager(server, backend)
     with pytest.raises(PermanentBackendError):
         manager.start(max_cycles=1)
