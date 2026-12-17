@@ -26,7 +26,6 @@ from alchemiscale.compute.manager import MAX_EVENTS, ComputeManager, _Cycle
 from alchemiscale.compute.settings import ComputeManagerSettings, ComputeServiceSettings
 from alchemiscale.compute.testing import FakeComputeBackend
 from alchemiscale.storage.models import (
-    ComputeManagerID,
     ComputeManagerState,
     ComputeServiceID,
     JobRecordKind,
@@ -64,10 +63,11 @@ class Server:
         self.n4js.action_tasks(self.tasks[:count], self.taskhub)
 
     def register_service(self, job_name: str) -> ComputeServiceID:
-        """Register a compute service for ``job_name``, as the job would."""
+        """Register a compute service for ``job_name``, as the job would,
+        under the ID of its manager's registration."""
         compute_service_id = self.compute_client.register(
             ComputeServiceID.new_from_name(job_name),
-            ComputeManagerID.new_from_name(job_name.rsplit(".", 1)[0]),
+            self.n4js.get_compute_manager_id(job_name.rsplit(".", 1)[0]),
         )
         self.services.setdefault(job_name, []).append(compute_service_id)
         return compute_service_id
