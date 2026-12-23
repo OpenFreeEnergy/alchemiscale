@@ -945,8 +945,8 @@ class ComputeManager:
         if not applied:
             self.logger.info(
                 "The shared state changed after this cycle read it; the job "
-                "records were merged, but the status change wasn't applied, and "
-                "is decided again next cycle"
+                "records were merged, but the status change and any transition "
+                "weren't applied, and are decided again next cycle"
             )
 
     def _reconcile(

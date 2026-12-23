@@ -7,9 +7,8 @@ They run at two layers:
   processes that register and claim Tasks
 - the other tests run on a
   :class:`~alchemiscale.compute.testing.FakeComputeBackend`, standing in for
-  each job's compute service through the API; the cycle tests (the other
-  classes) drive ``cycle()`` directly, and ``test_validate_failure_exits``
-  drives ``start()``
+  each job's compute service through the API, and mostly drive ``cycle()``
+  directly; those of startup and of pausing on errors drive ``start()``
 
 """
 
