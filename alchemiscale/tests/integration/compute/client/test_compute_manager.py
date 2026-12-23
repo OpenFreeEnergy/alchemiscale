@@ -1600,7 +1600,9 @@ class TestConcurrentPausing:
         assert state.registration.status == "DEGRADED"
         # both posted a pause; one transition applied
         assert caplog.text.count("Pausing:") == 2
-        assert caplog.text.count("Another instance changed the shared state") == 1
+        assert (
+            caplog.text.count("The shared state changed after this cycle read it") == 1
+        )
         assert state.registration.backoff_seconds == a.settings.sleep_interval
 
     def test_counts_failures_from_both(self, compute_setup, backend):
