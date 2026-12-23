@@ -224,6 +224,8 @@ Registrations
 All instances of a compute manager running under the same name share one registration.
 The first instance to register creates it, and later instances join it, so a rolling update, ``replicas: 2`` or an accidental second launch doesn't conflict with a running instance.
 Compute services belong to the registration rather than to an instance, so every instance counts the services any of them created.
+Instances don't coordinate submission, though: instances that submit from the same view of the jobs can together exceed ``max_compute_services`` by up to ``max_submit_per_cycle`` for each instance beyond the first.
+The surplus is bounded, and corrected as instances see each other's jobs and surplus compute services find no work.
 
 Each status update from any instance renews the registration.
 A registration that hasn't been updated within ``ALCHEMISCALE_COMPUTE_API_MANAGER_EXPIRE_SECONDS`` is stale, whatever its status.
@@ -266,10 +268,73 @@ Before registering, a compute manager checks the alchemiscale version the server
 If the server is older than the oldest version the manager supports, the manager exits with a message naming both versions.
 Upgrade the server before upgrading compute managers.
 
+The cycle
+=========
+
+Every cycle, whatever the instruction, a ``ComputeManager``:
+
+1. lists its jobs on the batch system;
+2. handles each terminal job it hasn't handled before: records a failure, or a sign of health, and removes the job;
+3. checks that running jobs' compute services have registered with the server;
+4. if the instruction is ``OK``, no job is pending, and there are tasks and spare capacity, submits new jobs;
+5. posts its status.
+
+Maintenance therefore runs even when there are no tasks, no capacity, or the instruction is ``SKIP``.
+
+Jobs are linked to compute services by name.
+The manager names each job ``{manager name}.{uuid hex}``, and the job's compute service registers under that name.
+Capacity is the number of distinct names across pending and running jobs and registered compute services, so a running job whose service has registered counts once.
+
+A batch system such as SLURM keeps reporting finished jobs for a while.
+The names of handled jobs are kept on the shared registration, so each terminal job's outcome is stored, and counted, once; two instances that read the state before either posts may both log and remove the job.
+A job that disappears without being seen in a terminal state has an unknown outcome: it is logged, and counts as neither a failure nor a sign of health.
+If it is listed again, as when the batch system's accounting lags behind, it is handled as if it had never disappeared: still pending or running, it is treated as active again rather than removed; terminal, its outcome is handled as usual.
+Without a ``finished_job_lookback``, a disappeared job's record is forgotten on the next cycle it isn't listed, so a job missing for two or more cycles and then listed again is handled as a new one.
+A handled job's name is kept until the job is no longer listed, or, with a ``finished_job_lookback``, until the lookback has passed since it ended.
+With a ``finished_job_lookback``, a terminal job that ended before the registration was created, such as one still listed after the registration expired and was replaced, may have been handled under the earlier registration: it counts as neither a failure nor a sign of health.
+
+A sign of health is a job that succeeded after its compute service was seen registered.
+The server records a compute service registering on its manager's shared registration, so a service that registers and finishes between two cycles is still seen.
+It does so only for a service named for one of the manager's jobs, and the manager forgets the record of a service whose job it isn't tracking once the record is older than ``registration_grace_period``.
+A job that fails with a ``WORKLOAD`` failure (non-zero exit, out of memory) is recorded as a failure; an ``INFRASTRUCTURE`` failure (preemption, a lost node) is recorded, but never counts against the manager.
+A failure the backend can't classify is treated as ``WORKLOAD``.
+Each failure's reason says whether the job failed before or after its compute service registered, which tells a broken template from, say, a GPU lost mid-run.
+
+A running job whose compute service hasn't registered within ``registration_grace_period`` seconds of the job starting is checked again on the next cycle.
+Once two checks at least ``registration_grace_period`` apart find it unregistered, it is removed and recorded as a ``WORKLOAD`` failure.
+The grace period is counted from when the job started running, not from submission, since a job may wait in a queue for hours.
+
 Creating a compute manager
 ==========================
 
-``alchemiscale`` provides a base class for creating a custom compute manager and, in the simplest case, only require defining how a compute service is created on a target compute platform.
+A compute manager runs on a batch system through a :class:`~alchemiscale.compute.backend.ComputeBackend`, a small driver that reports facts about its jobs and makes no policy decisions.
+A backend implements:
+
+``validate()``
+    Check settings and templates at startup, raising :class:`~alchemiscale.compute.backend.PermanentBackendError` if they're invalid. Any :class:`~alchemiscale.compute.backend.BackendError` raised here exits the manager.
+
+``list_jobs()``
+    Return this manager's jobs, read from the batch system, as :class:`~alchemiscale.compute.backend.Job` s with their state, ``submitted_at``, ``started_at`` and ``ended_at`` (timezone-aware), and for failures a :class:`~alchemiscale.compute.backend.FailureKind`.
+    Pick out the manager's jobs with :func:`~alchemiscale.compute.backend.is_own_job_name`, rather than keeping them in memory.
+
+``submit(name)``
+    Submit a job named ``name`` that starts a compute service with that name, and with ``compute_manager_id`` set to the backend's ``compute_manager_id`` attribute.
+    A batch system that can't use the name as given, such as Kubernetes, can submit under a derived name, keep ``name`` in the job's metadata, and report it as the job's name.
+
+``remove(job)``
+    Remove a job from the batch system, cancelling it if it is still running.
+
+and sets ``finished_job_lookback``: how long a finished job keeps appearing in ``list_jobs()``, or ``None`` if ``remove()`` deletes it.
+
+Backend methods run synchronously in the manager's cycle, so each must return within a bounded time; bound any retries and timeouts well within ``ALCHEMISCALE_COMPUTE_API_MANAGER_EXPIRE_SECONDS``.
+Backend methods raise :class:`~alchemiscale.compute.backend.TransientBackendError` for errors expected to clear on their own, such as a full submission queue or an API timeout, and :class:`~alchemiscale.compute.backend.PermanentBackendError` for errors that need a change, such as an invalid partition or missing permissions, chained from the original exception.
+
+To run a manager, pass the backend to :class:`~alchemiscale.compute.manager.ComputeManager`::
+
+    manager = ComputeManager(manager_settings, service_settings, MyBackend(...))
+    manager.start()
+
+:class:`~alchemiscale.compute.testing.FakeComputeBackend` is an in-memory backend for testing a manager without a cluster.
 
 .. _Deployment: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
 .. _alchemiscale-k8s: https://github.com/datryllic/alchemiscale-k8s/tree/main/compute
