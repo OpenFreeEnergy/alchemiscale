@@ -7,13 +7,13 @@ They run at two layers:
   processes that register and claim Tasks
 - the other tests run on a
   :class:`~alchemiscale.compute.testing.FakeComputeBackend`, standing in for
-  each job's compute service through the API; the cycle tests (the other
-  classes) drive ``cycle()`` directly, and ``test_validate_failure_exits``
-  drives ``start()``
+  each job's compute service through the API, and mostly drive ``cycle()``
+  directly; those of startup and of pausing on errors drive ``start()``
 
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import datetime
 from datetime import timedelta
 import logging
@@ -35,8 +35,11 @@ from alchemiscale.compute.backend import (
     TransientBackendError,
     make_job_name,
 )
-from alchemiscale.compute.client import AlchemiscaleComputeClient
-from alchemiscale.compute.manager import ComputeManager
+from alchemiscale.compute.client import (
+    AlchemiscaleComputeClient,
+    AlchemiscaleComputeManagerClientError,
+)
+from alchemiscale.compute.manager import MAX_EVENTS, ComputeManager, _Cycle
 from alchemiscale.compute.settings import ComputeManagerSettings, ComputeServiceSettings
 from alchemiscale.compute.testing import FakeComputeBackend
 from alchemiscale.storage.models import (
@@ -324,21 +327,27 @@ class TestComputeManager:
         assert len(LocalProcessBackend.service_processes) == 2
 
     def test_runtime_failure(self, compute_setup, manager: ComputeManager):
+        # an unexpected exception skips the cycle; enough in a row pause the
+        # manager, which keeps running
         LocalProcessBackend.exception = RuntimeError("Unexpected failure in manager")
+        manager.settings.max_cycle_errors = 1
 
-        with pytest.raises(RuntimeError):
-            manager.start(max_cycles=1)
+        manager.start(max_cycles=1)
 
         query = """MATCH (cmr:ComputeManagerRegistration) RETURN cmr"""
         record = compute_setup.n4js.execute_query(query).records[0]["cmr"]
-        assert record["status"] == ComputeManagerStatus.ERROR
-        assert record["detail"] == "RuntimeError('Unexpected failure in manager')"
+        assert record["status"] == ComputeManagerStatus.DEGRADED
+        assert record["pause_cause"] == "error"
+        assert "RuntimeError('Unexpected failure in manager')" in record["detail"]
 
     def test_clear_error(self, compute_setup, manager: ComputeManager):
-        LocalProcessBackend.exception = RuntimeError("Unexpected failure in manager")
-
-        with pytest.raises(RuntimeError):
-            manager.start(max_cycles=1)
+        # an ERROR registration, as a 0.8 manager leaves behind
+        manager._register()
+        manager.client.update_status(
+            manager.compute_manager_id,
+            ComputeManagerStatus.ERROR,
+            detail="RuntimeError('Unexpected failure in manager')",
+        )
 
         query = """
         MATCH (cmr:ComputeManagerRegistration {status: "ERROR"})
@@ -346,7 +355,8 @@ class TestComputeManager:
         """
 
         assert compute_setup.n4js.execute_query(query).records
-        manager.clear_error()
+        with pytest.warns(DeprecationWarning):
+            manager.clear_error()
         assert not compute_setup.n4js.execute_query(query).records
 
     def test_manager_keyboard_interrupt(self, manager: ComputeManager, caplog):
@@ -1113,3 +1123,619 @@ def test_validate_failure_exits(compute_setup):
     manager = make_manager(compute_setup, backend)
     with pytest.raises(PermanentBackendError):
         manager.start(max_cycles=1)
+
+
+def status_of(manager):
+    return get_state(manager).registration
+
+
+def hold_backoff(compute_setup):
+    """Push the stored backoff an hour out, so no probe is due during a test."""
+    compute_setup.n4js.execute_query(
+        """
+        MATCH (cmr:ComputeManagerRegistration)
+        SET cmr.backoff_until = datetime($t)
+        """,
+        t=(datetime.datetime.now(tz=datetime.UTC) + timedelta(hours=1)).isoformat(),
+    )
+
+
+def expire_backoff(manager):
+    """End the backoff with an operator's probe request."""
+    manager.client.request_probe(manager.settings.name)
+
+
+def fail_jobs(compute_setup, manager, backend, count, kind=FailureKind.WORKLOAD):
+    """Have the manager submit ``count`` jobs, which register and then fail."""
+    names = []
+    with one_submission_per_cycle(manager):
+        while len(names) < count:
+            name = next_job(manager, backend)
+            run_job(compute_setup, backend, name)
+            compute_setup.deregister_services(name)
+            backend.fail(name, kind)
+            names.append(name)
+    return names
+
+
+def succeed_job(compute_setup, manager, backend):
+    with one_submission_per_cycle(manager):
+        name = next_job(manager, backend)
+        run_job(compute_setup, backend, name)
+        manager.cycle()
+        finish_job(compute_setup, backend, name)
+    return name
+
+
+def next_job(manager, backend):
+    """Cycle, and return the job submitted, or one left pending by earlier
+    cycles, which blocks submission."""
+    before = set(backend.names())
+    manager.cycle()
+    new = set(backend.names()) - before
+    if not new:
+        new = set(backend.names(JobState.PENDING))
+    assert new, "the manager submitted nothing"
+    return sorted(new)[0]
+
+
+@contextlib.contextmanager
+def one_submission_per_cycle(manager):
+    per_cycle = manager.settings.max_submit_per_cycle
+    manager.settings.max_submit_per_cycle = 1
+    try:
+        yield
+    finally:
+        manager.settings.max_submit_per_cycle = per_cycle
+
+
+class TestPausing:
+    @pytest.fixture
+    def manager(self, compute_setup, backend):
+        # a long backoff, so that a paused manager doesn't probe mid-test
+        return make_manager(
+            compute_setup, backend, max_failed_jobs=2, sleep_interval=3600
+        )
+
+    def test_pauses_after_max_failed_jobs(self, compute_setup, manager, backend):
+        fail_jobs(compute_setup, manager, backend, 2)
+        manager.cycle()
+        assert status_of(manager).status == "OK"
+
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert reg.pause_cause == "workload"
+        assert "3 jobs failed since the last healthy job" in reg.detail
+        assert reg.backoff_seconds == manager.settings.sleep_interval
+
+        # paused: no new jobs, but maintenance and status updates continue
+        submitted = set(backend.names())
+        for _ in range(3):
+            manager.cycle()
+        assert set(backend.names()) <= submitted
+        assert status_of(manager).last_status_update > reg.last_status_update
+
+        # the error is in the history
+        errors = compute_setup.n4js.get_compute_manager_errors(manager.settings.name)
+        assert errors[0].status == "DEGRADED"
+
+    def test_max_failed_jobs_zero_and_none(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend, max_failed_jobs=0)
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+
+    def test_never_pauses_with_none(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend, max_failed_jobs=None)
+        fail_jobs(compute_setup, manager, backend, 6)
+        manager.cycle()
+        assert status_of(manager).status == "OK"
+
+    def test_infrastructure_failures_never_count(self, compute_setup, manager, backend):
+        fail_jobs(compute_setup, manager, backend, 4, FailureKind.INFRASTRUCTURE)
+        manager.cycle()
+        assert status_of(manager).status == "OK"
+
+    def test_sign_of_health_resets_count(self, compute_setup, manager, backend):
+        fail_jobs(compute_setup, manager, backend, 2)
+        succeed_job(compute_setup, manager, backend)
+        fail_jobs(compute_setup, manager, backend, 2)
+        manager.cycle()
+        assert status_of(manager).status == "OK"
+
+    def test_job_reported_many_cycles(self, compute_setup):
+        # on SLURM, finished jobs keep being listed: one failed job counts
+        # once, and one completed job resets the count once
+        backend = FakeComputeBackend(finished_job_lookback=timedelta(days=7))
+        manager = make_manager(compute_setup, backend, max_failed_jobs=1)
+
+        succeed_job(compute_setup, manager, backend)
+        fail_jobs(compute_setup, manager, backend, 1)
+        for _ in range(4):
+            manager.cycle()
+        assert status_of(manager).status == "OK"
+
+        # the old completed job doesn't keep resetting the count
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+
+    def test_registered_service_is_not_health(self, compute_setup, manager, backend):
+        # jobs whose services register and then fail (e.g. OOMKilled) still
+        # count, however many register
+        fail_jobs(compute_setup, manager, backend, 3)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+
+
+class TestRecovery:
+    @pytest.fixture
+    def manager(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend, max_failed_jobs=0)
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+        return manager
+
+    def test_no_probe_before_backoff(self, compute_setup, manager, backend):
+        hold_backoff(compute_setup)
+        jobs = set(backend.names())
+        manager.cycle()
+        assert set(backend.names()) == jobs
+
+    def test_probe_waits_for_work(self, compute_setup, manager, backend):
+        expire_backoff(manager)
+        jobs = set(backend.names())
+
+        compute_setup.set_tasks(0)
+        manager.cycle()
+        compute_setup.set_tasks(10)
+        failing = make_job_name("testmanager")
+        compute_setup.fail_service(failing)
+        manager.cycle()
+        assert set(backend.names()) == jobs
+        assert status_of(manager).probe_job is None
+
+        compute_setup.deregister_services(failing)
+        manager.cycle()
+        (probe,) = set(backend.names()) - jobs
+        assert status_of(manager).probe_job == probe
+
+    def test_probe_passes_then_probation(self, compute_setup, manager, backend):
+        expire_backoff(manager)
+        jobs = set(backend.names())
+        manager.cycle()
+        (probe,) = set(backend.names()) - jobs
+
+        # one job only, ignoring the computed target
+        manager.cycle()
+        assert set(backend.names()) - jobs == {probe}
+
+        run_job(compute_setup, backend, probe)
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "OK"
+        assert reg.probation_started_at is not None
+        assert reg.probe_job is None
+
+        # normal sizing resumes
+        manager.cycle()
+        assert len(set(backend.names()) - jobs) > 1
+
+        # a sign of health ends probation, and resets the backoff
+        compute_setup.deregister_services(probe)
+        backend.succeed(probe)
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "OK"
+        assert reg.probation_started_at is None
+        assert reg.backoff_seconds is None
+
+    def test_failure_on_probation(self, compute_setup, manager, backend):
+        backoff = status_of(manager).backoff_seconds
+        expire_backoff(manager)
+        jobs = set(backend.names())
+        manager.cycle()
+        (probe,) = set(backend.names()) - jobs
+        run_job(compute_setup, backend, probe)
+        manager.cycle()
+        assert status_of(manager).probation_started_at is not None
+
+        # the probe registered, then failed (e.g. OOMKilled)
+        compute_setup.deregister_services(probe)
+        backend.fail(probe)
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert "failed on probation" in reg.detail
+        assert reg.backoff_seconds == 2 * backoff
+
+    def test_leftover_job_does_not_end_probation(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend, max_failed_jobs=0)
+        # a job submitted before the pause, still running
+        compute_setup.set_tasks(1)
+        manager.cycle()
+        (leftover,) = backend.names()
+        run_job(compute_setup, backend, leftover)
+        compute_setup.set_tasks(10)
+
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+
+        expire_backoff(manager)
+        jobs = set(backend.names())
+        manager.cycle()
+        (probe,) = set(backend.names()) - jobs
+        run_job(compute_setup, backend, probe)
+        manager.cycle()
+        assert status_of(manager).probation_started_at is not None
+
+        compute_setup.deregister_services(leftover)
+        backend.fail(leftover)
+        manager.cycle()
+        assert status_of(manager).status == "OK"
+
+    def test_probe_fails(self, compute_setup, manager, backend):
+        backoff = status_of(manager).backoff_seconds
+        expire_backoff(manager)
+        jobs = set(backend.names())
+        manager.cycle()
+        (probe,) = set(backend.names()) - jobs
+
+        backend.fail(probe)
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert reg.probe_job is None
+        assert reg.backoff_seconds == 2 * backoff
+
+    def test_probe_without_verdict(self, compute_setup, manager, backend):
+        # a probe preempted before its service registered shows nothing
+        # about the configuration; the backoff stays, and it probes again
+        backoff = status_of(manager).backoff_seconds
+        expire_backoff(manager)
+        jobs = set(backend.names())
+        manager.cycle()
+        (probe,) = set(backend.names()) - jobs
+
+        backend.fail(probe, FailureKind.INFRASTRUCTURE, "preempted")
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert reg.probe_job is None
+        assert reg.backoff_seconds == backoff
+
+        manager.cycle()
+        assert status_of(manager).probe_job not in (None, probe)
+
+    def test_leftover_success_does_not_end_probation(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend, max_failed_jobs=0)
+        # a job submitted before the pause, whose service registered
+        compute_setup.set_tasks(1)
+        manager.cycle()
+        (leftover,) = backend.names()
+        run_job(compute_setup, backend, leftover)
+        manager.cycle()
+        compute_setup.set_tasks(10)
+
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+
+        expire_backoff(manager)
+        jobs = set(backend.names())
+        manager.cycle()
+        (probe,) = set(backend.names()) - jobs
+        run_job(compute_setup, backend, probe)
+        manager.cycle()
+        assert status_of(manager).probation_started_at is not None
+
+        finish_job(compute_setup, backend, leftover)
+        manager.cycle()
+        assert status_of(manager).probation_started_at is not None
+
+    def test_backoff_capped(self, compute_setup, manager, backend):
+        manager.settings.max_backoff = 2
+        for _ in range(3):
+            expire_backoff(manager)
+            jobs = set(backend.names())
+            manager.cycle()
+            (probe,) = set(backend.names()) - jobs
+            backend.fail(probe)
+            manager.cycle()
+        assert status_of(manager).backoff_seconds == 2
+
+    def test_health_from_leftover_job_ends_pause(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend, max_failed_jobs=0)
+        compute_setup.set_tasks(1)
+        manager.cycle()
+        (leftover,) = backend.names()
+        run_job(compute_setup, backend, leftover)
+        compute_setup.set_tasks(10)
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+
+        finish_job(compute_setup, backend, leftover)
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "OK"
+        assert reg.probation_started_at is None
+        assert reg.backoff_seconds is None
+
+    def test_restart_keeps_pause(self, compute_setup, manager, backend):
+        # the pause lives on the registration, not in the manager
+        restarted = make_manager(compute_setup, backend, max_failed_jobs=0)
+        assert restarted.compute_manager_id == manager.compute_manager_id
+        jobs = set(backend.names())
+        hold_backoff(compute_setup)
+        restarted.cycle()
+        assert set(backend.names()) == jobs
+        assert status_of(restarted).status == "DEGRADED"
+
+
+class TestBackendErrors:
+    def test_permanent_error_on_submit(self, compute_setup, manager, backend, caplog):
+        backend.submit_error = PermanentBackendError("invalid partition 'gpu'")
+        assert manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert reg.pause_cause == "permanent"
+        assert "invalid partition" in reg.detail
+
+        # the probe is a submission; while it fails, the manager stays paused
+        expire_backoff(manager)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+        assert status_of(manager).backoff_seconds == 2 * reg.backoff_seconds
+
+        # once fixed, the probe is accepted, and passes once it registers
+        backend.submit_error = None
+        expire_backoff(manager)
+        manager.cycle()
+        (probe,) = backend.names()
+        run_job(compute_setup, backend, probe)
+        manager.cycle()
+        assert status_of(manager).status == "OK"
+
+    def test_permanent_error_on_remove(self, compute_setup, manager, backend):
+        backend.remove_error = PermanentBackendError("forbidden: cannot delete jobs")
+        fail_jobs(compute_setup, manager, backend, 1)
+        manager.cycle()
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert reg.pause_cause == "permanent"
+        assert "cannot delete jobs" in reg.detail
+
+    def test_permanent_error_on_list(self, manager, backend):
+        backend.list_error = PermanentBackendError("forbidden: cannot list jobs")
+        assert manager.cycle()
+        assert status_of(manager).pause_cause == "permanent"
+
+    def test_runtime_permanent_error_does_not_exit(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend)
+        backend.submit_error = PermanentBackendError("missing RBAC rule")
+        manager.start(max_cycles=3)
+        assert status_of(manager).status == "DEGRADED"
+
+    def test_outage(self, compute_setup, manager, backend):
+        manager.settings.max_backend_outage = 60
+        backend.list_error = TransientBackendError("slurmctld not responding")
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "OK"
+        assert reg.outage_started_at is not None
+
+        # the outage is measured from its stored start
+        compute_setup.n4js.execute_query(
+            """
+            MATCH (cmr:ComputeManagerRegistration)
+            SET cmr.outage_started_at = datetime($t)
+            """,
+            t=ago(minutes=5).isoformat(),
+        )
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert reg.pause_cause == "outage"
+
+        # the probe is the cycle's own backend calls; no job is sent
+        expire_backoff(manager)
+        manager.cycle()
+        assert status_of(manager).status == "DEGRADED"
+
+        backend.list_error = None
+        expire_backoff(manager)
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "OK"
+        assert reg.outage_started_at is None
+        assert not backend.jobs
+
+    def test_brief_outage_cleared(self, compute_setup, manager, backend):
+        backend.list_error = TransientBackendError("timeout")
+        manager.cycle()
+        backend.list_error = None
+        manager.cycle()
+        reg = status_of(manager)
+        assert reg.status == "OK"
+        assert reg.outage_started_at is None
+
+
+class TestConcurrentPausing:
+    def test_no_submission_while_other_paused(self, compute_setup, backend):
+        a, b = (make_manager(compute_setup, backend, max_failed_jobs=0) for _ in "ab")
+        fail_jobs(compute_setup, a, backend, 1)
+        # a long backoff, so that b doesn't probe during the test
+        a.settings.sleep_interval = 3600
+        a.cycle()
+        assert status_of(a).status == "DEGRADED"
+
+        jobs = set(backend.names())
+        for _ in range(3):
+            b.cycle()
+        assert set(backend.names()) == jobs
+        assert status_of(b).status == "DEGRADED"
+
+    def test_lost_compare_and_set(self, compute_setup, caplog):
+        # both instances find failures and decide to pause from the same
+        # version; one transition is rejected, and no failure is lost or
+        # counted twice
+        backend = BarrierBackend(parties=2)
+        a, b = (make_manager(compute_setup, backend, max_failed_jobs=1) for _ in "ab")
+        backend.barrier = None
+        failed = fail_jobs(compute_setup, a, backend, 2)
+
+        backend.barrier = threading.Barrier(2)
+        caplog.clear()
+        assert run_concurrently(a.cycle, b.cycle) == [True] * 2
+        backend.barrier = None
+
+        state = get_state(a)
+        assert set(state.records_of(JobRecordKind.FAILURE)) == set(failed)
+        assert state.registration.status == "DEGRADED"
+        # both posted a pause; one transition applied
+        assert caplog.text.count("Pausing:") == 2
+        assert (
+            caplog.text.count("The shared state changed after this cycle read it") == 1
+        )
+        assert state.registration.backoff_seconds == a.settings.sleep_interval
+
+    def test_counts_failures_from_both(self, compute_setup, backend):
+        # failures recorded by different instances add up
+        a, b = (make_manager(compute_setup, backend, max_failed_jobs=1) for _ in "ab")
+        fail_jobs(compute_setup, a, backend, 1)
+        a.cycle()
+        fail_jobs(compute_setup, b, backend, 1)
+        b.cycle()
+        assert status_of(a).status == "DEGRADED"
+
+
+def test_operator_probe_request(compute_setup, backend):
+    manager = make_manager(compute_setup, backend, max_failed_jobs=0)
+    # only a paused manager can be asked to probe
+    with pytest.raises(AlchemiscaleComputeManagerClientError) as e:
+        manager.client.request_probe("testmanager")
+    assert e.value.status_code == 422
+
+    fail_jobs(compute_setup, manager, backend, 1)
+    manager.settings.sleep_interval = 3600
+    manager.cycle()
+    reg = status_of(manager)
+    assert reg.backoff_until > ago(seconds=0)
+
+    manager.client.request_probe("testmanager")
+    jobs = set(backend.names())
+    manager.cycle()
+    assert len(set(backend.names()) - jobs) == 1
+
+
+class TestUnexpectedErrors:
+    def test_pause_and_resume(self, compute_setup, backend):
+        manager = make_manager(compute_setup, backend, max_cycle_errors=2)
+        backend.list_error = RuntimeError("bug in the backend")
+        manager.start(max_cycles=3)
+        reg = status_of(manager)
+        assert reg.status == "DEGRADED"
+        assert reg.pause_cause == "error"
+        assert "RuntimeError('bug in the backend')" in reg.detail
+        # start() marks the manager stopped on returning
+        manager._stop = False
+
+        # while the error persists, the manager stays paused
+        expire_backoff(manager)
+        assert manager._cycle_through_errors()
+        assert status_of(manager).status == "DEGRADED"
+
+        # once a cycle completes after the backoff, it resumes on probation
+        backend.list_error = None
+        manager._cycle_through_errors()
+        reg = status_of(manager)
+        assert reg.status == "OK"
+        assert reg.probation_started_at is not None
+
+    def test_registration_kept_alive(self, compute_setup, backend):
+        # erroring cycles post nothing themselves, but still renew the
+        # registration, so it doesn't expire while they last
+        manager = make_manager(compute_setup, backend, max_cycle_errors=100)
+        manager.cycle()
+        backend.list_error = RuntimeError("bug in the backend")
+        before = status_of(manager).last_status_update
+        assert manager._cycle_through_errors()
+        assert status_of(manager).last_status_update > before
+        assert manager._cycle_errors == 1
+
+
+class TestInfrastructureFailures:
+    def test_halves_submission(self, compute_setup, backend, caplog):
+        manager = make_manager(
+            compute_setup, backend, max_submit_per_cycle=4, max_compute_services=8
+        )
+        manager.cycle()
+        assert len(backend.names()) == 4
+        for name in backend.names():
+            backend.fail(name, FailureKind.INFRASTRUCTURE, "node has a faulty GPU")
+        manager.cycle()
+        assert len(backend.names(JobState.PENDING)) == 2
+        assert "submitting 2 rather than 4" in caplog.text
+        assert status_of(manager).status == "OK"
+
+    def test_not_halved_with_other_outcomes(self, compute_setup, backend):
+        manager = make_manager(
+            compute_setup, backend, max_submit_per_cycle=4, max_compute_services=8
+        )
+        manager.cycle()
+        first, *rest = backend.names()
+        backend.fail(first, FailureKind.INFRASTRUCTURE)
+        for name in rest:
+            backend.fail(name, FailureKind.WORKLOAD)
+        manager.settings.max_failed_jobs = None
+        manager.cycle()
+        assert len(backend.names(JobState.PENDING)) == 4
+
+
+def test_events_recorded(compute_setup, backend):
+    manager = make_manager(compute_setup, backend, max_failed_jobs=0)
+    fail_jobs(compute_setup, manager, backend, 1)
+    manager.cycle()
+    expire_backoff(manager)
+    jobs = set(backend.names())
+    manager.cycle()
+    (probe,) = set(backend.names()) - jobs
+    run_job(compute_setup, backend, probe)
+    manager.cycle()
+
+    history = [
+        (e.status, e.detail)
+        for e in compute_setup.n4js.get_compute_manager_errors(manager.settings.name)
+    ]
+    assert history[0] == ("OK", "Probe passed; resuming on probation")
+    assert history[1] == ("DEGRADED", f"Probing with job '{probe}'")
+    assert history[2][0] == "DEGRADED"
+    assert "failed since the last healthy job" in history[2][1]
+
+
+def test_events_capped(compute_setup, backend, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    manager = make_manager(compute_setup, backend)
+    run = _Cycle.run
+
+    def run_with_events(cycle):
+        run(cycle)
+        for i in range(MAX_EVENTS + 1):
+            cycle.event(f"Event {i}")
+
+    monkeypatch.setattr(_Cycle, "run", run_with_events)
+    manager.cycle()
+
+    # the state update isn't rejected; the extra event is only logged
+    details = [
+        e.detail
+        for e in compute_setup.n4js.get_compute_manager_errors(manager.settings.name)
+    ]
+    assert details == [f"Event {i}" for i in reversed(range(MAX_EVENTS))]
+    assert f"Event {MAX_EVENTS} (not recorded" in caplog.text
