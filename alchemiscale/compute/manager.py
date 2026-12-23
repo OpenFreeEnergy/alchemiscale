@@ -509,9 +509,10 @@ class ComputeManager:
             if job.name in handled:
                 reason = handled[job.name].reason
                 disappeared = reason in (DISAPPEARED, DISAPPEARED_REGISTERED)
-                if (job.state.terminal and not disappeared) or job.name in failed:
+                if not disappeared or job.name in failed:
                     # removing again is harmless, and finishes a removal that
-                    # failed or a job cancelled for not registering
+                    # failed, of a terminal job or of one cancelled for not
+                    # registering, which may still be listed running
                     result.to_remove.append(job)
                     continue
                 # a job missing from one listing, as when the batch system's

@@ -971,6 +971,52 @@ class TestRegistrationCheck:
         assert "without its compute service registering" in record.reason
         assert name in state.records_of(JobRecordKind.HANDLED)
 
+    def test_failed_job_kept_off_capacity(
+        self, compute_setup, manager, backend, caplog
+    ):
+        # a job failed by the check, which the backend still lists after its
+        # FAILURE record is pruned, stays handled until it's removed
+        manager.settings.registration_grace_period = 60
+        manager.cycle()
+        compute_setup.set_tasks(0)
+        bad, good = backend.names()
+        backend.start(bad, started_at=ago(minutes=5))
+        run_job(compute_setup, backend, good)
+        manager.cycle()
+
+        def backdate_check():
+            compute_setup.n4js.execute_query(
+                """
+                MATCH (r:ComputeManagerJobRecord {job_name: $name, kind: "unregistered"})
+                SET r.at = datetime($at)
+                """,
+                name=bad,
+                at=ago(minutes=2).isoformat(),
+            )
+
+        backdate_check()
+        backend.remove_error = TransientBackendError("API timeout")
+        manager.cycle()
+        assert bad in get_state(manager).records_of(JobRecordKind.FAILURE)
+
+        # another job's success prunes the failure
+        finish_job(compute_setup, backend, good)
+        manager.cycle()
+        assert not get_state(manager).records_of(JobRecordKind.FAILURE)
+
+        # it isn't counted as active, nor failed again
+        manager.cycle()
+        state = get_state(manager)
+        assert bad not in state.records_of(JobRecordKind.ACTIVE)
+        assert bad in state.records_of(JobRecordKind.HANDLED)
+        backdate_check()
+        manager.cycle()
+        assert caplog.text.count(f"Job '{bad}' is running since") == 1
+
+        backend.remove_error = None
+        manager.cycle()
+        assert bad not in backend.jobs
+
     def test_registering_clears_check(self, compute_setup, manager, backend):
         manager.cycle()
         name = backend.names()[0]
