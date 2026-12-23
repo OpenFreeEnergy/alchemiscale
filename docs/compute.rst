@@ -286,9 +286,10 @@ The manager names each job ``{manager name}.{uuid hex}``, and the job's compute 
 Capacity is the number of distinct names across pending and running jobs and registered compute services, so a running job whose service has registered counts once.
 
 A batch system such as SLURM keeps reporting finished jobs for a while.
-The names of handled jobs are kept on the shared registration, so each terminal job is handled once, by whichever instance sees it first.
+The names of handled jobs are kept on the shared registration, so each terminal job's outcome is stored, and counted, once; two instances that read the state before either posts may both log and remove the job.
 A job that disappears without being seen in a terminal state has an unknown outcome: it is logged, and counts as neither a failure nor a sign of health.
 If it is listed again, as when the batch system's accounting lags behind, it is handled as if it had never disappeared: still pending or running, it is treated as active again rather than removed; terminal, its outcome is handled as usual.
+Without a ``finished_job_lookback``, a disappeared job's record is forgotten on the next cycle it isn't listed, so a job missing for two or more cycles and then listed again is handled as a new one.
 A handled job's name is kept until the job is no longer listed, or, with a ``finished_job_lookback``, until the lookback has passed since it ended.
 With a ``finished_job_lookback``, a terminal job that ended before the registration was created, such as one still listed after the registration expired and was replaced, may have been handled under the earlier registration: it counts as neither a failure nor a sign of health.
 

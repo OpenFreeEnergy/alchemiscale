@@ -5,9 +5,11 @@ They run at two layers:
 - lifecycle tests (:class:`TestComputeManager`) drive the real ``start()``
   loop, on a :class:`LocalProcessBackend` whose jobs are real compute service
   processes that register and claim Tasks
-- cycle tests (the other classes) drive ``cycle()`` directly on a
+- the other tests run on a
   :class:`~alchemiscale.compute.testing.FakeComputeBackend`, standing in for
-  each job's compute service through the API
+  each job's compute service through the API; the cycle tests (the other
+  classes) drive ``cycle()`` directly, and ``test_validate_failure_exits``
+  drives ``start()``
 
 """
 
@@ -982,6 +984,52 @@ class TestRegistrationCheck:
         assert "without its compute service registering" in record.reason
         assert name in state.records_of(JobRecordKind.HANDLED)
 
+    def test_failed_job_kept_off_capacity(
+        self, compute_setup, manager, backend, caplog
+    ):
+        # a job failed by the check, which the backend still lists after its
+        # FAILURE record is pruned, stays handled until it's removed
+        manager.settings.registration_grace_period = 60
+        manager.cycle()
+        compute_setup.set_tasks(0)
+        bad, good = backend.names()
+        backend.start(bad, started_at=ago(minutes=5))
+        run_job(compute_setup, backend, good)
+        manager.cycle()
+
+        def backdate_check():
+            compute_setup.n4js.execute_query(
+                """
+                MATCH (r:ComputeManagerJobRecord {job_name: $name, kind: "unregistered"})
+                SET r.at = datetime($at)
+                """,
+                name=bad,
+                at=ago(minutes=2).isoformat(),
+            )
+
+        backdate_check()
+        backend.remove_error = TransientBackendError("API timeout")
+        manager.cycle()
+        assert bad in get_state(manager).records_of(JobRecordKind.FAILURE)
+
+        # another job's success prunes the failure
+        finish_job(compute_setup, backend, good)
+        manager.cycle()
+        assert not get_state(manager).records_of(JobRecordKind.FAILURE)
+
+        # it isn't counted as active, nor failed again
+        manager.cycle()
+        state = get_state(manager)
+        assert bad not in state.records_of(JobRecordKind.ACTIVE)
+        assert bad in state.records_of(JobRecordKind.HANDLED)
+        backdate_check()
+        manager.cycle()
+        assert caplog.text.count(f"Job '{bad}' is running since") == 1
+
+        backend.remove_error = None
+        manager.cycle()
+        assert bad not in backend.jobs
+
     def test_registering_clears_check(self, compute_setup, manager, backend):
         manager.cycle()
         name = backend.names()[0]
@@ -1012,19 +1060,19 @@ class TestRegistrationCheck:
 
 class TestConcurrentInstances:
     def test_shared_capacity(self, compute_setup, backend):
+        # instances cycling in turn see each other's jobs, and share capacity
+        # exactly
         managers = [make_manager(compute_setup, backend) for _ in range(2)]
         assert managers[0].compute_manager_id == managers[1].compute_manager_id
 
         max_services = managers[0].settings.max_compute_services
-        per_cycle = managers[0].settings.max_submit_per_cycle
 
         for _ in range(5):
             for manager in managers:
                 manager.cycle()
                 for name in backend.names(JobState.PENDING):
                     run_job(compute_setup, backend, name)
-                # never more than one cycle's submissions over the limit
-                assert len(backend.jobs) <= max_services + per_cycle
+                assert len(backend.jobs) <= max_services
 
         assert len(backend.jobs) == max_services
 

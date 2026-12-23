@@ -215,7 +215,7 @@ class ComputeManagerSettings(BaseModel):
             "manager pauses or a probe fails."
         ),
     )
-    registration_grace_period: int = Field(
+    registration_grace_period: PositiveInt = Field(
         120,
         description=(
             "Seconds a running job's compute service may take to register with "
