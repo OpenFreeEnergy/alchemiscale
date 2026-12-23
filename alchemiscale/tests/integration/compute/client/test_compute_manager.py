@@ -1145,7 +1145,10 @@ def one_submission_per_cycle(manager):
 class TestPausing:
     @pytest.fixture
     def manager(self, compute_setup, backend):
-        return make_manager(compute_setup, backend, max_failed_jobs=2)
+        # a long backoff, so that a paused manager doesn't probe mid-test
+        return make_manager(
+            compute_setup, backend, max_failed_jobs=2, sleep_interval=3600
+        )
 
     def test_pauses_after_max_failed_jobs(self, compute_setup, manager, backend):
         fail_jobs(compute_setup, manager, backend, 2)
