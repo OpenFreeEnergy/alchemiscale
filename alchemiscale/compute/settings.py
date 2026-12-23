@@ -183,7 +183,7 @@ class ComputeManagerSettings(BaseModel):
         1800,
         description="Time in seconds to sleep before requesting another instruction.",
     )
-    registration_grace_period: int = Field(
+    registration_grace_period: PositiveInt = Field(
         120,
         description=(
             "Seconds a running job's compute service may take to register with "

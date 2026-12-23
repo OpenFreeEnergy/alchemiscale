@@ -103,10 +103,11 @@ class ComputeManager:
     jobs' compute services have registered, and, if there is work and
     capacity, submits new jobs. Facts about jobs are kept on the
     registration, which all instances of the manager share, so that several
-    instances under one name handle each job once and count each other's
-    jobs. Submission isn't coordinated between them: instances that submit
-    from the same view of the jobs can exceed ``max_compute_services`` by up
-    to ``max_submit_per_cycle`` for each instance beyond the first.
+    instances under one name store and count each job's outcome once, and
+    count each other's jobs. Submission isn't coordinated between them:
+    instances that submit from the same view of the jobs can exceed
+    ``max_compute_services`` by up to ``max_submit_per_cycle`` for each
+    instance beyond the first.
 
     """
 
@@ -466,9 +467,9 @@ class ComputeManager:
         detail: str | None,
         saturation: float,
         update: ComputeManagerStateUpdate,
-    ) -> tuple[bool, ComputeManagerState]:
+    ):
         self.logger.info(f"Updating manager status at '{self.client.api_url}'")
-        applied, state = self.client.update_state(
+        applied, _ = self.client.update_state(
             self.compute_manager_id,
             status,
             detail=detail,
@@ -477,10 +478,10 @@ class ComputeManager:
         )
         if not applied:
             self.logger.info(
-                "Another instance changed the shared state this cycle; "
-                "reconsidering next cycle"
+                "The shared state changed after this cycle read it; the job "
+                "records were merged, but the status change wasn't applied, and "
+                "is decided again next cycle"
             )
-        return applied, state
 
     def _reconcile(
         self,
@@ -491,9 +492,11 @@ class ComputeManager:
     ) -> Reconciliation:
         """Compare the backend's jobs with the shared state.
 
-        Each terminal job is handled once: its outcome is recorded, and it is
-        removed. Running jobs whose compute service hasn't registered are
-        checked against the registration grace period.
+        Each terminal job not yet handled has its outcome recorded, and is
+        removed; two instances reading the state before either posts may both
+        handle a job, but its outcome is stored once. Running jobs whose
+        compute service hasn't registered are checked against the
+        registration grace period.
 
         """
         result = Reconciliation()
@@ -517,7 +520,8 @@ class ComputeManager:
                     continue
                 # a job missing from one listing, as when the batch system's
                 # accounting lags, was taken to have disappeared; it is
-                # handled as if it never had
+                # handled as if it never had. Without a lookback, one missing
+                # from two listings has no record left, and is handled as new
                 self.logger.info(f"Job '{job.name}' is listed again")
                 result.forget.append((job.name, JobRecordKind.HANDLED))
                 if reason == DISAPPEARED_REGISTERED:

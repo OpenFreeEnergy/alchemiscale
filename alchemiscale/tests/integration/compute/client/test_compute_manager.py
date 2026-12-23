@@ -5,9 +5,11 @@ They run at two layers:
 - lifecycle tests (:class:`TestComputeManager`) drive the real ``start()``
   loop, on a :class:`LocalProcessBackend` whose jobs are real compute service
   processes that register and claim Tasks
-- cycle tests (the other classes) drive ``cycle()`` directly on a
+- the other tests run on a
   :class:`~alchemiscale.compute.testing.FakeComputeBackend`, standing in for
-  each job's compute service through the API
+  each job's compute service through the API; the cycle tests (the other
+  classes) drive ``cycle()`` directly, and ``test_validate_failure_exits``
+  drives ``start()``
 
 """
 
@@ -1047,19 +1049,19 @@ class TestRegistrationCheck:
 
 class TestConcurrentInstances:
     def test_shared_capacity(self, compute_setup, backend):
+        # instances cycling in turn see each other's jobs, and share capacity
+        # exactly
         managers = [make_manager(compute_setup, backend) for _ in range(2)]
         assert managers[0].compute_manager_id == managers[1].compute_manager_id
 
         max_services = managers[0].settings.max_compute_services
-        per_cycle = managers[0].settings.max_submit_per_cycle
 
         for _ in range(5):
             for manager in managers:
                 manager.cycle()
                 for name in backend.names(JobState.PENDING):
                     run_job(compute_setup, backend, name)
-                # never more than one cycle's submissions over the limit
-                assert len(backend.jobs) <= max_services + per_cycle
+                assert len(backend.jobs) <= max_services
 
         assert len(backend.jobs) == max_services
 

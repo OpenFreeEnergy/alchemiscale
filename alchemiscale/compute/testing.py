@@ -7,14 +7,7 @@
 import datetime
 from datetime import timedelta
 
-from .backend import (
-    ComputeBackend,
-    FailureKind,
-    Job,
-    JobState,
-    PermanentBackendError,
-    TransientBackendError,
-)
+from .backend import ComputeBackend, FailureKind, Job, JobState
 
 
 class FakeComputeBackend(ComputeBackend):
@@ -110,8 +103,4 @@ class FakeComputeBackend(ComputeBackend):
         del self.jobs[name]
 
 
-__all__ = [
-    "FakeComputeBackend",
-    "PermanentBackendError",
-    "TransientBackendError",
-]
+__all__ = ["FakeComputeBackend"]
